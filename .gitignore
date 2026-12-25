@@ -1,0 +1,5 @@
+node_modules/
+dist/
+Chronoblade-Astral-Rift.html
+.DS_Store
+*.log
