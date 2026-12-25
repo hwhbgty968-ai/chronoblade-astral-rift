@@ -117,6 +117,12 @@ class SoundEngine {
       | 'boss'
       | 'break'
       | 'click'
+      | 'block'
+      | 'stagger'
+      | 'flask'
+      | 'laser'
+      | 'whisper'
+      | 'buy'
   ): void {
     if (!this.ctx || this.muted) return;
     switch (sfx) {
@@ -221,6 +227,36 @@ class SoundEngine {
         break;
       case 'click':
         this.osc('triangle', 740, 960, 0.05, 0.12);
+        break;
+      case 'block':
+        // Metallic shield clank when striking an Aegis Templar's shield
+        this.osc('triangle', 920, 620, 0.1, 0.24);
+        this.osc('square', 460, 310, 0.08, 0.16);
+        this.noise(0.06, 0.16, 2600);
+        break;
+      case 'stagger':
+        // Deep resonant poise-break shatter!
+        this.osc('sawtooth', 260, 72, 0.38, 0.32);
+        this.osc('sine', 1320, 880, 0.28, 0.24, 0.02);
+        this.osc('triangle', 1760, 1175, 0.25, 0.2, 0.05);
+        this.noise(0.18, 0.24, 1800);
+        break;
+      case 'flask':
+        // Shimmering elixir gulp
+        this.osc('sine', 440, 880, 0.16, 0.2);
+        this.osc('triangle', 660, 1320, 0.22, 0.18, 0.07);
+        break;
+      case 'laser':
+        this.osc('sawtooth', 880, 220, 0.28, 0.22);
+        this.noise(0.24, 0.2, 2400);
+        break;
+      case 'whisper':
+        this.osc('sine', 528, 396, 0.55, 0.18);
+        this.osc('triangle', 792, 594, 0.45, 0.12, 0.1);
+        break;
+      case 'buy':
+        this.osc('square', 988, 1319, 0.08, 0.16);
+        this.osc('square', 1319, 1568, 0.12, 0.16, 0.06);
         break;
     }
   }

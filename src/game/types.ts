@@ -1,7 +1,12 @@
+import type { DyeId, GearSlot, OriginId } from './armory';
+import type { CutsceneScript } from './story';
+
 export type SkillId = 'chrono' | 'blink' | 'vortex' | 'solar' | 'cryo' | 'clone';
 export type PassiveId = 'blademaster' | 'chronomancer' | 'elementalist' | 'vanguard';
 export type ElementType = 'physical' | 'chrono' | 'lightning' | 'void' | 'solar' | 'cryo';
-export type RoomKind = 'combat' | 'elite' | 'relic' | 'forge' | 'fountain' | 'boss';
+export type RoomKind = 'combat' | 'elite' | 'relic' | 'forge' | 'fountain' | 'merchant' | 'boss';
+export type DifficultyId = 'initiate' | 'nightmare' | 'abyssal';
+
 export type EnemyKind =
   | 'wisp'
   | 'stalker'
@@ -10,6 +15,9 @@ export type EnemyKind =
   | 'frost'
   | 'bomber'
   | 'sentinel'
+  | 'aegis_knight'
+  | 'hex_weaver'
+  | 'laser_obelisk'
   | 'boss_verdant'
   | 'boss_pyroclast'
   | 'boss_aeternus';
@@ -23,6 +31,19 @@ export type FusionId =
   | 'thermal_meltdown'
   | 'event_horizon'
   | 'dual_resonance';
+
+export interface DifficultyDef {
+  id: DifficultyId;
+  name: string;
+  color: string;
+  desc: string;
+  enemyHp: number;
+  enemyDmg: number;
+  enemySpd: number;
+  fireRate: number;
+  extraWaves: number;
+  shardMult: number;
+}
 
 export interface SkillEvolution {
   id: string;
@@ -63,10 +84,19 @@ export interface RelicDef {
   desc: string;
 }
 
+export interface CursedPactDef {
+  id: 'blood_oath' | 'glass_clock' | 'executioner_vow' | 'greed_sigil';
+  name: string;
+  color: string;
+  boon: string;
+  curse: string;
+}
+
 export interface BiomeDef {
   id: number;
   name: string;
   subtitle: string;
+  weather: 'rain' | 'embers' | 'starlight';
   floorA: string;
   floorB: string;
   floorAccent: string;
@@ -84,7 +114,7 @@ export interface BiomeDef {
 }
 
 export interface MetaBlessingDef {
-  id: 'vitality' | 'flow' | 'edge' | 'fortune';
+  id: 'vitality' | 'flow' | 'edge' | 'fortune' | 'flask' | 'grimoire';
   name: string;
   desc: string;
   maxRank: number;
@@ -98,7 +128,10 @@ export interface MetaSave {
   bossesSlain: number;
   fusionsTriggered: number;
   runsPlayed: number;
+  difficulty: DifficultyId;
   blessings: Record<MetaBlessingDef['id'], number>;
+  unlockedArmory: string[];
+  cutscenesSeen: string[];
 }
 
 export interface StatusEffects {
@@ -130,15 +163,24 @@ export interface Player {
   shield: number;
   mana: number;
   maxMana: number;
+  flasks: number;
+  maxFlasks: number;
+  flaskCooldown: number;
   level: number;
   xp: number;
   xpNext: number;
   gold: number;
   skillPoints: number;
   weaponTier: number;
+  origin: OriginId | null;
+  equipped: Record<GearSlot, string>;
+  ownedGear: string[];
+  dye: DyeId;
   comboStep: number;
   comboResetTimer: number;
   attackCooldown: number;
+  attackSwingTimer: number;
+  attackSwingDir: number;
   dashTimer: number;
   dashCooldown: number;
   dashVx: number;
@@ -147,18 +189,24 @@ export interface Player {
   parryTimer: number;
   parryCooldown: number;
   parryRiposteTimer: number;
+  hazardTick: number;
   hurtFlash: number;
   walkCycle: number;
   phoenixUsed: boolean;
   scarf: ScarfNode[];
+  scarfB: ScarfNode[];
+  unlockedSkills: Record<SkillId, boolean>;
   cooldowns: Record<SkillId, number>;
   evolutions: Record<string, boolean>;
   passives: Record<PassiveId, number>;
   relics: string[];
+  pacts: CursedPactDef['id'][];
   solarBladesTimer: number;
   solarBladesAngle: number;
   solarBladeCount: number;
 }
+
+export type ActiveCutscene = CutsceneScript;
 
 export interface Enemy {
   id: number;
@@ -174,6 +222,9 @@ export interface Enemy {
   r: number;
   hp: number;
   maxHp: number;
+  poise: number;
+  maxPoise: number;
+  staggerTimer: number;
   speed: number;
   damage: number;
   xpValue: number;
@@ -182,6 +233,11 @@ export interface Enemy {
   aiState: 'chase' | 'windup' | 'attack' | 'recover' | 'teleport' | 'charge';
   phase: number;
   aimAngle: number;
+  shieldAngle?: number;
+  healTargetId?: number;
+  laserCharge?: number;
+  laserFire?: number;
+  laserAngle?: number;
   telegraphTimer: number;
   telegraphMax: number;
   telegraphX: number;
@@ -194,6 +250,37 @@ export interface Enemy {
   judgmentTimer: number;
   judgmentDamage: number;
   facingLeft: boolean;
+  hazardTick: number;
+}
+
+export interface PendingSpawn {
+  id: number;
+  kind: EnemyKind;
+  x: number;
+  y: number;
+  isElite: boolean;
+  affix?: EliteAffix;
+  timer: number;
+  maxTimer: number;
+}
+
+export interface FloorDecal {
+  x: number;
+  y: number;
+  r: number;
+  kind: 'scorch' | 'frost' | 'void' | 'blood' | 'crack';
+  alpha: number;
+}
+
+export interface ShrineProp {
+  id: string;
+  kind: 'lore' | 'blood_altar' | 'grimoire' | 'merchant_stall';
+  x: number;
+  y: number;
+  r: number;
+  used: boolean;
+  label: string;
+  color: string;
 }
 
 export interface Projectile {
@@ -321,7 +408,7 @@ export interface DestructibleProp {
 
 export interface Pickup {
   id: number;
-  kind: 'hp' | 'mana' | 'gold' | 'shard' | 'chest';
+  kind: 'hp' | 'mana' | 'gold' | 'shard' | 'chest' | 'flask';
   x: number;
   y: number;
   vx: number;
@@ -362,12 +449,16 @@ export interface ChoiceOption {
   subtitle: string;
   tag: string;
   color: string;
+  costGold?: number;
+  sold?: boolean;
   apply: () => void;
 }
 
 export interface ActiveChoiceModal {
   title: string;
   subtitle: string;
+  canClose?: boolean;
+  isMerchant?: boolean;
   options: ChoiceOption[];
 }
 
@@ -386,11 +477,14 @@ export interface InputState {
 export interface GameSnapshot {
   mode: 'title' | 'playing' | 'gameover' | 'victory';
   paused: boolean;
+  difficulty: DifficultyId;
   floor: number;
   roomIndex: number;
   roomsPerFloor: number;
   roomKind: RoomKind;
   roomCleared: boolean;
+  wave: number;
+  totalWaves: number;
   biome: BiomeDef;
   score: number;
   kills: number;
@@ -400,10 +494,22 @@ export interface GameSnapshot {
   comboRank: string;
   comboTimer: number;
   elapsedSec: number;
-  boss: { name: string; title: string; hp: number; maxHp: number; phase: number } | null;
+  boss: {
+    name: string;
+    title: string;
+    hp: number;
+    maxHp: number;
+    poise: number;
+    maxPoise: number;
+    staggerTimer: number;
+    phase: number;
+  } | null;
   fusionBanner: { name: string; desc: string; color: string; timer: number } | null;
+  loreToast: { title: string; text: string; timer: number } | null;
   lastSkillCast: { id: SkillId; timer: number } | null;
   nearPortal: Portal | null;
+  nearShrine: ShrineProp | null;
   pendingModal: ActiveChoiceModal | null;
+  activeCutscene: ActiveCutscene | null;
   shardsEarnedThisRun: number;
 }

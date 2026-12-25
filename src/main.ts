@@ -2,7 +2,7 @@ import './style.css';
 import { sound } from './game/audio';
 import { CANVAS_H, CANVAS_W } from './game/catalogs';
 import { GameEngine } from './game/engine';
-import { PixelRenderer } from './game/renderer';
+import { IllustratedRenderer, RENDER_H, RENDER_W } from './game/renderer';
 import { HudController } from './ui/hud';
 
 function boot(): void {
@@ -13,23 +13,24 @@ function boot(): void {
   stage.id = 'stage';
   app.appendChild(stage);
 
+  // Full-HD 1280x720 anti-aliased illustrated canvas (zero pixelation!)
   const canvas = document.createElement('canvas');
   canvas.id = 'game-canvas';
-  canvas.width = CANVAS_W;
-  canvas.height = CANVAS_H;
+  canvas.width = RENDER_W;
+  canvas.height = RENDER_H;
   stage.appendChild(canvas);
 
   const ctx = canvas.getContext('2d')!;
-  ctx.imageSmoothingEnabled = false;
+  ctx.imageSmoothingEnabled = true;
 
-  const renderer = new PixelRenderer();
+  const renderer = new IllustratedRenderer();
   let hud!: HudController;
   const engine = new GameEngine(() => {
     hud?.renderOverlay(false);
   });
   hud = new HudController(stage, engine);
 
-  // Map viewport client coords to crisp 480x270 canvas coords
+  // Map pointer coordinates into logical world-camera space (480x270)
   const mapMouse = (clientX: number, clientY: number) => {
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
@@ -37,14 +38,12 @@ function boot(): void {
     engine.input.mouseY = ((clientY - rect.top) / rect.height) * CANVAS_H;
   };
 
-  canvas.addEventListener('pointermove', (e) => {
-    mapMouse(e.clientX, e.clientY);
-  });
+  canvas.addEventListener('pointermove', (e) => mapMouse(e.clientX, e.clientY));
 
   canvas.addEventListener('pointerdown', (e) => {
     sound.unlock();
     mapMouse(e.clientX, e.clientY);
-    if (engine.mode !== 'playing' || engine.paused || engine.pendingModal) return;
+    if (engine.mode !== 'playing' || engine.paused || engine.pendingModal || engine.activeCutscene) return;
     if (e.button === 0) {
       engine.input.attack = true;
       engine.triggerAttack();
@@ -59,47 +58,67 @@ function boot(): void {
 
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
-  // Keyboard bindings
   window.addEventListener('keydown', (e) => {
     const key = e.key.toLowerCase();
     const code = e.code;
 
-    // Prevent scrolling on Space / Arrow keys / Tab
     if (code === 'Space' || code.startsWith('Arrow') || code === 'Tab') {
       e.preventDefault();
     }
 
-    // Choice modal keyboard selection (1, 2, 3)
-    if (engine.pendingModal) {
-      if (key === '1' || key === '2' || key === '3') {
-        const idx = Number(key) - 1;
-        engine.pendingModal.options[idx]?.apply();
-        hud.renderOverlay(true);
+    // Active Cutscene navigation (Space / Enter advances slide; Esc skips to choices/end)
+    if (engine.activeCutscene) {
+      if (code === 'Space' || key === 'enter') {
+        hud.advanceCutscene();
+      } else if (code === 'Escape') {
+        hud.skipCutscene();
       }
       return;
     }
 
-    // Start game on Enter from title screen
-    if (engine.mode === 'title' && !hud.titleBlessingsOpen && key === 'enter') {
+    // Choice / Merchant / Altar modal shortcuts
+    if (engine.pendingModal) {
+      if (code === 'Escape' && engine.pendingModal.canClose) {
+        engine.closePendingModal();
+        hud.renderOverlay(true);
+        return;
+      }
+      if (key === '1' || key === '2' || key === '3' || key === '4') {
+        const idx = Number(key) - 1;
+        const opt = engine.pendingModal.options[idx];
+        if (opt && !opt.sold) {
+          opt.apply();
+          hud.renderOverlay(true);
+        }
+      }
+      return;
+    }
+
+    if (engine.mode === 'title' && !hud.titleBlessingsOpen && !hud.chroniclesOpen && key === 'enter') {
       sound.unlock();
       engine.startNewRun();
       hud.renderOverlay(true);
       return;
     }
 
-    // Toggle Skill Mastery Tree (T or Tab)
+    // RPG Modals: I = Custom Armoury, T/Tab = Skills & Evolutions, L = Lore Chronicles, Esc/P = Pause
+    if (key === 'i') {
+      hud.toggleArmory();
+      return;
+    }
     if (key === 't' || code === 'Tab') {
       hud.toggleSkillTree();
       return;
     }
-
-    // Toggle Pause / Close Skill Tree (Esc or P)
+    if (key === 'l') {
+      hud.toggleChronicles();
+      return;
+    }
     if (code === 'Escape' || key === 'p') {
       hud.togglePause();
       return;
     }
 
-    // Movement state
     if (key === 'w' || code === 'ArrowUp') engine.input.up = true;
     if (key === 's' || code === 'ArrowDown') engine.input.down = true;
     if (key === 'a' || code === 'ArrowLeft') engine.input.left = true;
@@ -109,15 +128,15 @@ function boot(): void {
 
     sound.unlock();
 
-    // Portal interaction (E when near portal, or Enter)
-    if ((key === 'e' || key === 'enter') && engine.getNearPortal()) {
-      engine.interactPortal();
+    if ((key === 'e' || key === 'enter') && (engine.getNearShrine() || engine.getNearPortal())) {
+      engine.interactNearby();
       hud.renderOverlay(true);
       return;
     }
 
-    // Combat actions
-    if (key === 'j') {
+    if (key === 'h') {
+      engine.useFlask();
+    } else if (key === 'j') {
       engine.input.attack = true;
       engine.triggerAttack();
     } else if (key === 'k') {
@@ -157,7 +176,6 @@ function boot(): void {
     engine.input.attack = false;
   });
 
-  // Main 60fps simulation + pixel render loop
   let lastTs = performance.now();
   const frame = (ts: number) => {
     const dt = Math.min(0.05, Math.max(0, (ts - lastTs) / 1000));
@@ -165,7 +183,7 @@ function boot(): void {
 
     engine.update(dt);
     renderer.render(ctx, engine);
-    hud.syncHud();
+    hud.syncHud(dt);
 
     requestAnimationFrame(frame);
   };

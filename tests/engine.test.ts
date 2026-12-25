@@ -1,16 +1,26 @@
 import { describe, expect, it } from 'vitest';
+import { ARMOR_DYES, GEAR_CATALOG } from '../src/game/armory';
+import { DIFFICULTIES, FUSIONS, SKILLS, getFusionPartner } from '../src/game/catalogs';
 import { GameEngine } from '../src/game/engine';
-import { FUSIONS, SKILLS, getFusionPartner } from '../src/game/catalogs';
+import { CHRONICLE_CHAPTERS, CUTSCENES } from '../src/game/story';
+import type { SkillId } from '../src/game/types';
 
-describe('CHRONOBLADE: ASTRAL RIFT — Core Engine & Ultra Skills', () => {
+function unlockAllSkills(eng: GameEngine): void {
+  for (const sk of SKILLS) {
+    eng.unlockSkill(sk.id);
+  }
+}
+
+describe('CHRONOBLADE: ASTRAL RIFT — Dark-Fantasy RPG Engine, Armoury, Cutscenes & Hardcore Combat', () => {
   it('initializes run cleanly and supports 3-hit blade combo with crescent wave on hit 3', () => {
     const eng = new GameEngine();
-    eng.startNewRun();
+    eng.startNewRun(true);
     expect(eng.mode).toBe('playing');
-    expect(eng.enemies.length).toBeGreaterThan(0);
+    expect(eng.enemies.length + eng.pendingSpawns.length).toBeGreaterThan(0);
 
-    // Place a target right in front of the hero
+    // Place a target right in front of Kaelen
     eng.enemies = [];
+    eng.pendingSpawns = [];
     const target = eng.spawnEnemy('juggernaut', eng.player.x + 22, eng.player.y, false);
     const startHp = target.hp;
     eng.player.aimAngle = 0;
@@ -31,12 +41,12 @@ describe('CHRONOBLADE: ASTRAL RIFT — Core Engine & Ultra Skills', () => {
     expect(eng.projectiles.length).toBeGreaterThan(projBefore);
   });
 
-  it('executes Perfect Parry: reflects enemy bullets at 2.6x homing damage and stuns melee attackers', () => {
+  it('executes Perfect Parry: reflects enemy bullets at 2.4x homing damage and stuns melee attackers', () => {
     const eng = new GameEngine();
-    eng.startNewRun();
+    eng.startNewRun(true);
     eng.player.mana = 20;
 
-    // Spawn enemy bullet right next to hero
+    // Spawn enemy bullet right next to Kaelen
     eng.projectiles.push({
       id: 999,
       fromPlayer: false,
@@ -57,7 +67,7 @@ describe('CHRONOBLADE: ASTRAL RIFT — Core Engine & Ultra Skills', () => {
     expect(eng.triggerParry()).toBe(true);
     expect(eng.projectiles[0].fromPlayer).toBe(true);
     expect(eng.projectiles[0].homing).toBe(true);
-    expect(eng.projectiles[0].damage).toBeGreaterThanOrEqual(52);
+    expect(eng.projectiles[0].damage).toBeGreaterThanOrEqual(48);
     expect(eng.parriesCount).toBe(1);
     expect(eng.player.mana).toBeGreaterThan(20);
     expect(eng.player.parryRiposteTimer).toBeGreaterThan(0);
@@ -73,40 +83,50 @@ describe('CHRONOBLADE: ASTRAL RIFT — Core Engine & Ultra Skills', () => {
     expect(eng.parriesCount).toBe(2);
   });
 
-  it('casts all 6 ultra-advanced skills and supports Phantom Mirage SWAP detonation', () => {
+  it('enforces Progressive Skill Awakening and casts all 6 skills + Phantom Mirage SWAP detonation', () => {
     const eng = new GameEngine();
-    eng.startNewRun();
+    eng.meta.blessings.grimoire = 0;
+    eng.startNewRun(true);
+
+    // Only Chrono Rift and Astral Blink start unlocked!
+    expect(eng.isSkillUnlocked('chrono')).toBe(true);
+    expect(eng.isSkillUnlocked('blink')).toBe(true);
+    expect(eng.isSkillUnlocked('vortex')).toBe(false);
+    expect(eng.isSkillUnlocked('solar')).toBe(false);
+    expect(eng.isSkillUnlocked('cryo')).toBe(false);
+    expect(eng.isSkillUnlocked('clone')).toBe(false);
+
+    // Casting a locked skill is refused until awakened
+    eng.player.mana = 100;
+    expect(eng.castSkill('vortex')).toBe(false);
+
+    // Awaken all 6 skills and verify each cast
+    unlockAllSkills(eng);
     eng.enemies = [
       eng.spawnEnemy('wisp', eng.player.x + 40, eng.player.y),
       eng.spawnEnemy('stalker', eng.player.x + 70, eng.player.y - 10),
     ];
 
-    // 1. Chrono Rift
     eng.player.mana = 100;
     expect(eng.castSkill('chrono')).toBe(true);
     expect(eng.zones.some((z) => z.kind === 'chrono')).toBe(true);
 
-    // 2. Astral Blink Strike
     eng.player.mana = 100;
     expect(eng.castSkill('blink')).toBe(true);
     expect(eng.bolts.length).toBeGreaterThan(0);
 
-    // 3. Singularity Vortex
     eng.player.mana = 100;
     expect(eng.castSkill('vortex')).toBe(true);
     expect(eng.zones.some((z) => z.kind === 'vortex')).toBe(true);
 
-    // 4. Solar Cataclysm + orbiting solar blades
     eng.player.mana = 100;
     expect(eng.castSkill('solar')).toBe(true);
     expect(eng.player.solarBladesTimer).toBeGreaterThan(0);
     expect(eng.player.solarBladeCount).toBe(3);
 
-    // 5. Cryo Shatter Nova
     eng.player.mana = 100;
     expect(eng.castSkill('cryo')).toBe(true);
 
-    // 6. Phantom Mirage summon + SWAP recast!
     eng.player.mana = 100;
     expect(eng.castSkill('clone')).toBe(true);
     expect(eng.clones.length).toBe(1);
@@ -120,10 +140,13 @@ describe('CHRONOBLADE: ASTRAL RIFT — Core Engine & Ultra Skills', () => {
   it('unlocks and applies branching Skill Evolutions (all 18 defined)', () => {
     expect(SKILLS.flatMap((s) => s.evolutions).length).toBe(18);
     const eng = new GameEngine();
-    eng.startNewRun();
+    eng.startNewRun(true);
     eng.player.skillPoints = 10;
 
-    // Test Twin Timelines, Fivefold Corona, Binary Singularity, Glacial Spires, Bullet Reversal
+    // Cannot evolve a sealed skill until it is awakened
+    expect(eng.unlockEvolution('clone_twin')).toBe(false);
+
+    unlockAllSkills(eng);
     expect(eng.unlockEvolution('clone_twin')).toBe(true);
     expect(eng.unlockEvolution('solar_corona')).toBe(true);
     expect(eng.unlockEvolution('vortex_twin')).toBe(true);
@@ -152,7 +175,7 @@ describe('CHRONOBLADE: ASTRAL RIFT — Core Engine & Ultra Skills', () => {
     expect(eng.player.shield).toBeGreaterThan(shieldBefore);
     expect(eng.zones.filter((z) => z.kind === 'glacial_spire').length).toBe(4);
 
-    // Test Chrono Bullet Reversal when dome expires
+    // Chrono Bullet Reversal when dome expires
     eng.zones = [];
     eng.clones = [];
     eng.hitStop = 0;
@@ -190,7 +213,7 @@ describe('CHRONOBLADE: ASTRAL RIFT — Core Engine & Ultra Skills', () => {
     expect(getFusionPartner('vortex', 'chrono')?.id).toBe('event_horizon');
     expect(getFusionPartner('clone', 'solar')?.id).toBe('dual_resonance');
 
-    const pairs: [Parameters<GameEngine['castSkill']>[0], Parameters<GameEngine['castSkill']>[0], string][] = [
+    const pairs: [SkillId, SkillId, string][] = [
       ['vortex', 'solar', 'SUPERNOVA QUASAR'],
       ['cryo', 'blink', 'SUPERCONDUCT SHATTER'],
       ['chrono', 'blink', 'JUDGMENT CUT END'],
@@ -201,7 +224,8 @@ describe('CHRONOBLADE: ASTRAL RIFT — Core Engine & Ultra Skills', () => {
 
     for (const [first, second, expectedName] of pairs) {
       const eng = new GameEngine();
-      eng.startNewRun();
+      eng.startNewRun(true);
+      unlockAllSkills(eng);
       eng.grantRelic('prism_core');
       eng.enemies = [eng.spawnEnemy('boss_verdant', eng.player.x + 28, eng.player.y)];
       eng.player.mana = 100;
@@ -213,36 +237,169 @@ describe('CHRONOBLADE: ASTRAL RIFT — Core Engine & Ultra Skills', () => {
     }
   });
 
-  it('clears chamber, spawns branching portals, fights multi-phase boss, and saves meta blessings', () => {
-    const eng = new GameEngine();
-    eng.startNewRun();
-    eng.enemies = [eng.spawnEnemy('wisp', eng.player.x + 20, eng.player.y)];
-    eng.damageEnemy(eng.enemies[0], 9999, true, 'physical', 0, 0);
-    // Advance past crit hit-stop frame
-    eng.update(0.05);
-    eng.update(0.05);
+  it('runs Prologue Story Cutscene, applies RPG Origin Oaths, and exposes 4 Lore Chronicles', () => {
+    expect(CHRONICLE_CHAPTERS.length).toBe(4);
+    expect(Object.keys(CUTSCENES).length).toBe(5);
 
+    const eng = new GameEngine();
+    eng.startNewRun(false);
+    expect(eng.activeCutscene?.id).toBe('prologue');
+
+    const baseHp = eng.player.maxHp;
+    const baseFlasks = eng.player.maxFlasks;
+    const wardChoice = eng.activeCutscene!.choices!.find((c) => c.originId === 'oath_ward')!;
+    eng.resolveCutsceneChoice(wardChoice);
+
+    expect(eng.activeCutscene).toBeNull();
+    expect(eng.player.origin).toBe('oath_ward');
+    expect(eng.player.maxHp).toBe(baseHp + 25);
+    expect(eng.player.maxFlasks).toBe(baseFlasks + 1);
+    expect(eng.player.dye).toBe('emerald_rift');
+  });
+
+  it('supports Custom Armoury forging, equipping, live scarf dyes, and Armor Damage Reduction', () => {
+    expect(GEAR_CATALOG.length).toBe(16);
+    expect(ARMOR_DYES.length).toBe(5);
+
+    const eng = new GameEngine();
+    eng.startNewRun(true);
+    eng.player.gold = 500;
+    const hpBefore = eng.player.maxHp;
+    const dmgBefore = eng.getSwordDamage();
+
+    // Forge & equip Mythic Armor + Mythic Weapon + Solar Dye
+    expect(eng.buyGear('arm_sovereign_aegis')).toBe(true);
+    expect(eng.buyGear('wpn_aeternus_edge')).toBe(true);
+    eng.setDye('solar_gold');
+
+    expect(eng.player.equipped.armor).toBe('arm_sovereign_aegis');
+    expect(eng.player.equipped.weapon).toBe('wpn_aeternus_edge');
+    expect(eng.player.dye).toBe('solar_gold');
+    expect(eng.player.maxHp).toBe(hpBefore + 50);
+    expect(eng.getSwordDamage()).toBeGreaterThan(dmgBefore * 1.25);
+    expect(eng.getGearStats().damageReduce).toBeCloseTo(0.22, 2);
+
+    // Verify Armor Damage Reduction reduces incoming hit compared to unarmored baseline
+    eng.player.shield = 0;
+    eng.player.invulnTimer = 0;
+    const curHp = eng.player.hp;
+    eng.damagePlayer(50, eng.player.x + 20, eng.player.y);
+    const takenArmored = curHp - eng.player.hp;
+    expect(takenArmored).toBeLessThan(45);
+  });
+
+  it('implements Hardcore Mechanics: Difficulty Tiers, Crimson Flask, Directional Shield Block, Boss Poise Break & Merchant Bazaar', () => {
+    expect(DIFFICULTIES.length).toBe(3);
+
+    // Difficulty HP scaling check
+    const engInit = new GameEngine();
+    engInit.setDifficulty('initiate');
+    engInit.startNewRun(true);
+    const initMob = engInit.spawnEnemy('juggernaut', 200, 200);
+
+    const engAbyss = new GameEngine();
+    engAbyss.setDifficulty('abyssal');
+    engAbyss.startNewRun(true);
+    const abyssMob = engAbyss.spawnEnemy('juggernaut', 200, 200);
+    expect(abyssMob.maxHp).toBeGreaterThan(initMob.maxHp * 1.5);
+
+    // Crimson Astral Flask heal & cooldown check
+    engInit.player.hp = 40;
+    const flasksBefore = engInit.player.flasks;
+    expect(engInit.useFlask()).toBe(true);
+    expect(engInit.player.flasks).toBe(flasksBefore - 1);
+    expect(engInit.player.hp).toBeGreaterThan(70);
+    expect(engInit.player.invulnTimer).toBeGreaterThan(0);
+
+    // Aegis Templar directional frontal shield (blocks 80%) vs backstab flank (100%+)
+    const templar = engInit.spawnEnemy('aegis_knight', 300, 200);
+    templar.shieldAngle = 0; // facing right (+x)
+    const frontalDmg = engInit.damageEnemy(templar, 50, false, 'physical', 0, 0, {
+      srcX: templar.x + 30,
+      srcY: templar.y,
+    });
+    const flankDmg = engInit.damageEnemy(templar, 50, false, 'physical', 0, 0, {
+      srcX: templar.x - 30,
+      srcY: templar.y,
+    });
+    expect(frontalDmg).toBeLessThanOrEqual(12);
+    expect(flankDmg).toBeGreaterThanOrEqual(45);
+
+    // Boss Poise / Stagger Break grants +50% damage
+    const boss = engInit.spawnEnemy('boss_verdant', 350, 200);
+    expect(boss.maxPoise).toBeGreaterThan(0);
+    engInit.damageEnemy(boss, 10, false, 'physical', 0, 0, { poiseDmg: boss.maxPoise + 10 });
+    expect(boss.staggerTimer).toBeGreaterThan(2);
+    const staggeredDmg = engInit.damageEnemy(boss, 40, false, 'physical', 0, 0);
+    expect(staggeredDmg).toBe(60); // 40 * 1.5 stagger bonus!
+
+    // Wandering Rift Merchant Bazaar auto-opens on room entry, can be closed, and re-opened via stall
+    engInit.buildRoom('merchant', true);
+    expect(engInit.pendingModal?.isMerchant).toBe(true);
+    expect(engInit.pendingModal?.canClose).toBe(true);
+    engInit.closePendingModal();
+    expect(engInit.pendingModal).toBeNull();
+
+    const stall = engInit.shrines.find((s) => s.kind === 'merchant_stall')!;
+    expect(stall).toBeDefined();
+    engInit.player.x = stall.x;
+    engInit.player.y = stall.y;
+    expect(engInit.interactNearby()).toBe(true);
+    expect(engInit.pendingModal?.isMerchant).toBe(true);
+    engInit.closePendingModal();
+    expect(engInit.pendingModal).toBeNull();
+  });
+
+  it('handles multi-wave chambers, portals, 3-phase boss with cutscene, Phoenix Ember & Meta Blessings', () => {
+    const eng = new GameEngine();
+    eng.setDifficulty('nightmare');
+    eng.startNewRun(true);
+
+    // Nightmare chamber 1 has 2 waves; clearing wave 1 schedules wave 2 via pendingSpawns
+    expect(eng.totalWaves).toBeGreaterThanOrEqual(2);
+    eng.pendingSpawns = [];
+    eng.enemies = [eng.spawnEnemy('wisp', eng.player.x + 20, eng.player.y)];
+    eng.damageEnemy(eng.enemies[0], 9999, false, 'physical', 0, 0);
+    eng.hitStop = 0;
+    eng.update(0.05);
+    expect(eng.wave).toBe(2);
+    expect(eng.pendingSpawns.length).toBeGreaterThan(0);
+    expect(eng.roomCleared).toBe(false);
+
+    // Finish final wave -> chamber clears and spawns branching portals
+    eng.pendingSpawns = [];
+    eng.enemies = [eng.spawnEnemy('wisp', eng.player.x + 20, eng.player.y)];
+    eng.damageEnemy(eng.enemies[0], 9999, false, 'physical', 0, 0);
+    eng.hitStop = 0;
+    eng.update(0.05);
     expect(eng.roomCleared).toBe(true);
     expect(eng.portals.length).toBe(3);
 
-    // Move hero onto first portal and enter
+    // Enter portal to Chamber 2
     const firstPortal = eng.portals[0];
     eng.player.x = firstPortal.x;
     eng.player.y = firstPortal.y;
     expect(eng.interactPortal()).toBe(true);
     expect(eng.roomIndex).toBe(2);
 
-    // Boss room & Phase 2 transition
+    // Boss room triggers Act I boss cutscene + 3-Phase transition
     eng.pendingModal = null;
     eng.buildRoom('boss', true);
+    expect(eng.activeCutscene?.id).toBe('act1_boss');
+    eng.resolveCutsceneChoice(eng.activeCutscene!.choices![0]);
+    expect(eng.activeCutscene).toBeNull();
+
     const boss = eng.enemies.find((e) => e.isBoss)!;
     expect(boss).toBeDefined();
     expect(boss.phase).toBe(1);
-    boss.hp = Math.floor(boss.maxHp * 0.4);
+    boss.hp = Math.floor(boss.maxHp * 0.55);
     eng.update(0.02);
     expect(boss.phase).toBe(2);
+    boss.hp = Math.floor(boss.maxHp * 0.25);
+    eng.update(0.02);
+    expect(boss.phase).toBe(3);
 
-    // Phoenix Ember lethal survival check
+    // Phoenix Ember lethal survival check (45% of maxHp)
     eng.grantRelic('phoenix_ash');
     eng.player.invulnTimer = 0;
     eng.player.shield = 0;
@@ -250,12 +407,18 @@ describe('CHRONOBLADE: ASTRAL RIFT — Core Engine & Ultra Skills', () => {
     eng.damagePlayer(999, boss.x, boss.y);
     expect(eng.mode).toBe('playing');
     expect(eng.player.phoenixUsed).toBe(true);
-    expect(eng.player.hp).toBeGreaterThan(50);
+    expect(eng.player.hp).toBeGreaterThanOrEqual(Math.round(eng.player.maxHp * 0.4));
 
-    // Meta blessing upgrade check
-    eng.meta.shards = 200;
-    const beforeRank = eng.meta.blessings.edge;
+    // Meta blessing upgrades (including new flask & grimoire blessings)
+    eng.meta.shards = 400;
+    const beforeEdge = eng.meta.blessings.edge;
+    const beforeFlask = eng.meta.blessings.flask;
+    const beforeGrimoire = eng.meta.blessings.grimoire;
     expect(eng.buyMetaBlessing('edge')).toBe(true);
-    expect(eng.meta.blessings.edge).toBe(beforeRank + 1);
+    expect(eng.buyMetaBlessing('flask')).toBe(true);
+    expect(eng.buyMetaBlessing('grimoire')).toBe(true);
+    expect(eng.meta.blessings.edge).toBe(beforeEdge + 1);
+    expect(eng.meta.blessings.flask).toBe(beforeFlask + 1);
+    expect(eng.meta.blessings.grimoire).toBe(beforeGrimoire + 1);
   });
 });

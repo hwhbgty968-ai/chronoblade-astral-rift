@@ -249,6 +249,63 @@ const SENTINEL_GRID = [
   '................',
 ];
 
+const AEGIS_KNIGHT_GRID = [
+  '....KKKKKKKK....',
+  '...KggGGGGggK...',
+  '..KgGGmmmmGGgK..',
+  '..KGmmKKKKmmGK..',
+  '.KKGmmKCCKmmGKK.',
+  'KSSKKmmmmmmKKGGK',
+  'KSWWKmmGGmmKmmGK',
+  'KSWWKmmmmmmKmmGK',
+  'KSWWKmmGGmmKmmGK',
+  'KSSKKmmmmmmKKGGK',
+  '.KK.KmmKKmmK.KK.',
+  '....KmmK.KmmK...',
+  '...KmmK...KmmK..',
+  '...KKK.....KKK..',
+  '................',
+  '................',
+];
+
+const HEX_WEAVER_GRID = [
+  '.....KKKKKK.....',
+  '....KppppppK....',
+  '...KpPPPPPPpK...',
+  '...KPKRKKRKPK...',
+  '..KpPPKKKKPPpK..',
+  '..KppPGGGGPppK..',
+  '.KeKppPPPPppKeK.',
+  '.KeKppppppppKeK.',
+  '..K.KppGGppK.K..',
+  '....KppppppK....',
+  '...KppKppKppK...',
+  '...KKK.KK.KKK...',
+  '................',
+  '................',
+  '................',
+  '................',
+];
+
+const LASER_OBELISK_GRID = [
+  '......KKKK......',
+  '.....KggggK.....',
+  '....KgGGGGgK....',
+  '...KgGCCCCGgK...',
+  '...KGCKWWKCGK...',
+  '..KgGCKWWKCGgK..',
+  '..KgGCCCCCCGgK..',
+  '...KgGGGGGGgK...',
+  '...KggmmmmggK...',
+  '....KgmmmmgK....',
+  '.....KmmmmK.....',
+  '......KmmK......',
+  '.....KCCCCK.....',
+  '......KKKK......',
+  '................',
+  '................',
+];
+
 const BOSS_GRID = [
   '......KKKKKKKKKKKK......',
   '....KKggggggggggggKK....',
@@ -450,6 +507,9 @@ export function getSpriteAtlas(): SpriteAtlas {
     frost: bakePixels(FROST_GRID, { K: '#091520', i: '#0284c7', I: '#7dd3fc', W: '#f0f9ff', C: '#38e8ff' }),
     bomber: bakePixels(BOMBER_GRID, { K: '#170a08', b: '#451a03', B: '#991b1b', O: '#f97316', o: '#ea580c', Y: '#fef08a' }),
     sentinel: bakePixels(SENTINEL_GRID, { K: '#0a0f18', g: '#92400e', G: '#f5b942', C: '#38e8ff', W: '#ffffff', m: '#334155' }),
+    aegis_knight: bakePixels(AEGIS_KNIGHT_GRID, { K: '#0a0e16', g: '#b45309', G: '#f5b942', m: '#475569', S: '#0ea5e9', W: '#e0f2fe', C: '#38e8ff' }),
+    hex_weaver: bakePixels(HEX_WEAVER_GRID, { K: '#091114', p: '#115e59', P: '#0f766e', R: '#fb7185', G: '#f5b942', e: '#34d399' }),
+    laser_obelisk: bakePixels(LASER_OBELISK_GRID, { K: '#080c16', g: '#a16207', G: '#f5b942', C: '#f43f5e', W: '#fffbeb', m: '#334155' }),
     boss_verdant: bakePixels(BOSS_GRID, { K: '#071412', g: '#115e59', G: '#14b8a6', C: '#2dd4bf', A: '#5eead4', W: '#ffffff', m: '#1f3a36', M: '#2e5950' }),
     boss_pyroclast: bakePixels(BOSS_GRID, { K: '#180806', g: '#9a3412', G: '#f97316', C: '#fb923c', A: '#fde047', W: '#fffbeb', m: '#3b1914', M: '#5c261d' }),
     boss_aeternus: bakePixels(BOSS_GRID, { K: '#070c1a', g: '#b45309', G: '#f5b942', C: '#38e8ff', A: '#fef08a', W: '#ffffff', m: '#1e2c48', M: '#304870' }),
