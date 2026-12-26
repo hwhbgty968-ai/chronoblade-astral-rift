@@ -2,7 +2,7 @@ import './style.css';
 import { sound } from './game/audio';
 import { CANVAS_H, CANVAS_W } from './game/catalogs';
 import { GameEngine } from './game/engine';
-import { IllustratedRenderer, RENDER_H, RENDER_W } from './game/renderer';
+import { RENDER_H, RENDER_W, Renderer3D } from './game/renderer3d';
 import { HudController } from './ui/hud';
 
 function boot(): void {
@@ -13,24 +13,37 @@ function boot(): void {
   stage.id = 'stage';
   app.appendChild(stage);
 
-  // Full-HD 1280x720 anti-aliased illustrated canvas (zero pixelation!)
+  // Full-HD 1280x720 Real-Time 3D WebGL Canvas (Genshin Impact x Zelda Sky-Bridge Engine)
   const canvas = document.createElement('canvas');
   canvas.id = 'game-canvas';
   canvas.width = RENDER_W;
   canvas.height = RENDER_H;
   stage.appendChild(canvas);
 
-  const ctx = canvas.getContext('2d')!;
-  ctx.imageSmoothingEnabled = true;
+  // Crisp 2D Screen-Space Projection Layer (Damage numbers, Z-Lock diamond, Stamina Wheel, Compass Minimap)
+  const fxCanvas = document.createElement('canvas');
+  fxCanvas.id = 'fx-overlay-canvas';
+  fxCanvas.width = RENDER_W;
+  fxCanvas.height = RENDER_H;
+  stage.appendChild(fxCanvas);
+  const fxCtx = fxCanvas.getContext('2d')!;
 
-  const renderer = new IllustratedRenderer();
+  const renderer = new Renderer3D(canvas);
   let hud!: HudController;
   const engine = new GameEngine(() => {
     hud?.renderOverlay(false);
   });
   hud = new HudController(stage, engine);
 
-  // Map pointer coordinates into logical world-camera space (480x270)
+  // 3D Orbit Camera Drag + Quick-Click Attack/Parry Handling
+  let draggingCam = false;
+  let dragMoved = 0;
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let dragBtn = -1;
+  let orbitLeftHeld = false;
+  let orbitRightHeld = false;
+
   const mapMouse = (clientX: number, clientY: number) => {
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
@@ -38,22 +51,53 @@ function boot(): void {
     engine.input.mouseY = ((clientY - rect.top) / rect.height) * CANVAS_H;
   };
 
-  canvas.addEventListener('pointermove', (e) => mapMouse(e.clientX, e.clientY));
-
   canvas.addEventListener('pointerdown', (e) => {
     sound.unlock();
     mapMouse(e.clientX, e.clientY);
     if (engine.mode !== 'playing' || engine.paused || engine.pendingModal || engine.activeCutscene) return;
+
+    if (e.button === 1) {
+      e.preventDefault();
+      engine.toggleLockOn();
+      return;
+    }
+
+    draggingCam = true;
+    dragMoved = 0;
+    dragStartX = e.clientX;
+    dragStartY = e.clientY;
+    dragBtn = e.button;
+
     if (e.button === 0) {
       engine.input.attack = true;
       engine.triggerAttack();
-    } else if (e.button === 2) {
-      engine.triggerParry();
+    }
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    mapMouse(e.clientX, e.clientY);
+    if (!draggingCam) return;
+    const dx = e.clientX - dragStartX;
+    const dy = e.clientY - dragStartY;
+    dragStartX = e.clientX;
+    dragStartY = e.clientY;
+    dragMoved += Math.hypot(dx, dy);
+
+    // Dragging (especially RMB drag or deliberate LMB drag) smoothly orbits 3D camera 360°!
+    if (dragBtn === 2 || dragMoved > 8) {
+      engine.input.camYaw += dx * 0.0068;
+      renderer.camPitch = Math.max(-0.08, Math.min(0.62, renderer.camPitch + dy * 0.0038));
     }
   });
 
   window.addEventListener('pointerup', (e) => {
     if (e.button === 0) engine.input.attack = false;
+    if (draggingCam && dragBtn === 2 && dragMoved < 10) {
+      // Quick Right-Click triggers Perfect Parry!
+      engine.triggerParry();
+    }
+    draggingCam = false;
+    dragBtn = -1;
   });
 
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -66,7 +110,7 @@ function boot(): void {
       e.preventDefault();
     }
 
-    // Active Cutscene navigation (Space / Enter advances slide; Esc skips to choices/end)
+    // Active Cutscene navigation
     if (engine.activeCutscene) {
       if (code === 'Space' || key === 'enter') {
         hud.advanceCutscene();
@@ -101,7 +145,7 @@ function boot(): void {
       return;
     }
 
-    // RPG Modals: I = Custom Armoury, T/Tab = Skills & Evolutions, L = Lore Chronicles, Esc/P = Pause
+    // RPG Modals: I = 3D Custom Armoury & Transmog, T/Tab = Skill Mastery, L = Chronicles, Esc/P = Pause
     if (key === 'i') {
       hud.toggleArmory();
       return;
@@ -119,10 +163,16 @@ function boot(): void {
       return;
     }
 
+    // Movement & 3D Camera Orbit Arrows
     if (key === 'w' || code === 'ArrowUp') engine.input.up = true;
     if (key === 's' || code === 'ArrowDown') engine.input.down = true;
-    if (key === 'a' || code === 'ArrowLeft') engine.input.left = true;
-    if (key === 'd' || code === 'ArrowRight') engine.input.right = true;
+    if (key === 'a') engine.input.left = true;
+    if (key === 'd') engine.input.right = true;
+    if (code === 'ArrowLeft') orbitLeftHeld = true;
+    if (code === 'ArrowRight') orbitRightHeld = true;
+    if (code === 'ShiftLeft' || code === 'ShiftRight') {
+      engine.input.sprint = true;
+    }
 
     if (engine.mode !== 'playing' || engine.paused) return;
 
@@ -134,15 +184,25 @@ function boot(): void {
       return;
     }
 
-    if (key === 'h') {
+    if (code === 'Space') {
+      // Zelda Jump -> Mid-Air Astral Paraglider!
+      engine.triggerJumpOrGlide();
+    } else if (code === 'ShiftLeft' || code === 'ShiftRight') {
+      // Genshin/Zelda Dodge-Dash (triggers Flurry Rush on tight dodge!)
+      engine.triggerDash();
+    } else if (key === 'g') {
+      // Active Equipped Weapon Gear Art!
+      engine.castGearArt();
+    } else if (key === 'x') {
+      // Zelda Z-Target Lock-On!
+      engine.toggleLockOn();
+    } else if (key === 'h') {
       engine.useFlask();
     } else if (key === 'j') {
       engine.input.attack = true;
       engine.triggerAttack();
     } else if (key === 'k') {
       engine.triggerParry();
-    } else if (code === 'Space' || code === 'ShiftLeft' || code === 'ShiftRight') {
-      engine.triggerDash();
     } else if (key === '1' || key === 'q') {
       engine.castSkill('chrono');
     } else if (key === '2' || key === 'e') {
@@ -163,8 +223,11 @@ function boot(): void {
     const code = e.code;
     if (key === 'w' || code === 'ArrowUp') engine.input.up = false;
     if (key === 's' || code === 'ArrowDown') engine.input.down = false;
-    if (key === 'a' || code === 'ArrowLeft') engine.input.left = false;
-    if (key === 'd' || code === 'ArrowRight') engine.input.right = false;
+    if (key === 'a') engine.input.left = false;
+    if (key === 'd') engine.input.right = false;
+    if (code === 'ArrowLeft') orbitLeftHeld = false;
+    if (code === 'ArrowRight') orbitRightHeld = false;
+    if (code === 'ShiftLeft' || code === 'ShiftRight') engine.input.sprint = false;
     if (key === 'j') engine.input.attack = false;
   });
 
@@ -173,7 +236,10 @@ function boot(): void {
     engine.input.down = false;
     engine.input.left = false;
     engine.input.right = false;
+    engine.input.sprint = false;
     engine.input.attack = false;
+    orbitLeftHeld = false;
+    orbitRightHeld = false;
   });
 
   let lastTs = performance.now();
@@ -181,8 +247,11 @@ function boot(): void {
     const dt = Math.min(0.05, Math.max(0, (ts - lastTs) / 1000));
     lastTs = ts;
 
+    if (orbitLeftHeld) engine.input.camYaw -= dt * 2.2;
+    if (orbitRightHeld) engine.input.camYaw += dt * 2.2;
+
     engine.update(dt);
-    renderer.render(ctx, engine);
+    renderer.render(engine, fxCtx);
     hud.syncHud(dt);
 
     requestAnimationFrame(frame);

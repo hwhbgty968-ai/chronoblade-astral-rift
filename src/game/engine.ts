@@ -3,8 +3,15 @@ import {
   DYE_MAP,
   GEAR_CATALOG,
   GEAR_MAP,
+  GEAR_RESONANCES,
+  MASTERY_XP_THRESHOLDS,
+  MAX_MASTERY_RANK,
   STARTER_LOADOUT,
+  getActiveResonances,
+  getHoneGoldCost,
+  getMasteryRank,
   type DyeId,
+  type GearResonanceDef,
   type GearSlot,
   type OriginId,
 } from './armory';
@@ -157,6 +164,8 @@ export class GameEngine {
     left: false,
     right: false,
     attack: false,
+    sprint: false,
+    camYaw: 0,
     mouseX: CANVAS_W * 0.65,
     mouseY: CANVAS_H * 0.5,
     moveJoyX: 0,
@@ -199,7 +208,7 @@ export class GameEngine {
     const maxMana = 80 + b.flow * 12;
     const maxFlasks = 2 + b.flask;
     const px = WORLD_W * 0.5;
-    const py = WORLD_H * 0.76;
+    const py = WORLD_H - 94;
 
     const unlockedSkills: Record<SkillId, boolean> = {
       chrono: true,
@@ -211,21 +220,35 @@ export class GameEngine {
     };
 
     const starterOwned = [...new Set([...Object.values(STARTER_LOADOUT), ...this.meta.unlockedArmory])];
+    const safeCosmetic: Record<GearSlot, string | null> = {
+      weapon: this.meta.cosmeticEquipped.weapon && starterOwned.includes(this.meta.cosmeticEquipped.weapon) ? this.meta.cosmeticEquipped.weapon : null,
+      helm: this.meta.cosmeticEquipped.helm && starterOwned.includes(this.meta.cosmeticEquipped.helm) ? this.meta.cosmeticEquipped.helm : null,
+      armor: this.meta.cosmeticEquipped.armor && starterOwned.includes(this.meta.cosmeticEquipped.armor) ? this.meta.cosmeticEquipped.armor : null,
+      cloak: this.meta.cosmeticEquipped.cloak && starterOwned.includes(this.meta.cosmeticEquipped.cloak) ? this.meta.cosmeticEquipped.cloak : null,
+    };
 
     this.player = {
       x: px,
       y: py,
+      z: 0,
       vx: 0,
       vy: 0,
+      vz: 0,
       r: 7,
-      facingX: 1,
-      facingY: 0,
-      aimAngle: 0,
+      facingX: 0,
+      facingY: -1,
+      aimAngle: -Math.PI / 2,
       hp: maxHp,
       maxHp,
       shield: 0,
       mana: maxMana,
       maxMana,
+      stamina: 100,
+      maxStamina: 100,
+      gliding: false,
+      sprinting: false,
+      flurryTimer: 0,
+      lockTargetId: null,
       flasks: maxFlasks,
       maxFlasks,
       flaskCooldown: 0,
@@ -237,8 +260,15 @@ export class GameEngine {
       weaponTier: 1,
       origin: null,
       equipped: { ...STARTER_LOADOUT },
+      cosmeticEquipped: safeCosmetic,
+      hiddenSlots: { ...this.meta.hiddenSlots },
       ownedGear: starterOwned,
       dye: 'astral_cyan',
+      gearArtCooldown: 0,
+      gearArtAnim: 0,
+      hitCounter: 0,
+      dashBuffTimer: 0,
+      shieldRegenTimer: 0,
       comboStep: 0,
       comboResetTimer: 0,
       attackCooldown: 0,
@@ -256,8 +286,8 @@ export class GameEngine {
       hurtFlash: 0,
       walkCycle: 0,
       phoenixUsed: false,
-      scarf: Array.from({ length: 10 }, (_, i) => ({ x: px - i * 3, y: py })),
-      scarfB: Array.from({ length: 8 }, (_, i) => ({ x: px - i * 3, y: py + 3 })),
+      scarf: Array.from({ length: 10 }, (_, i) => ({ x: px, y: py + i * 3 })),
+      scarfB: Array.from({ length: 8 }, (_, i) => ({ x: px + 2, y: py + i * 3 })),
       unlockedSkills,
       cooldowns: { chrono: 0, blink: 0, vortex: 0, solar: 0, cryo: 0, clone: 0 },
       evolutions: {},
@@ -268,6 +298,17 @@ export class GameEngine {
       solarBladesAngle: 0,
       solarBladeCount: 3,
     };
+
+    // Apply starter gear / mastery maxHp & maxMana bonuses cleanly
+    const gs = this.getGearStats();
+    if (gs.maxHp > 0) {
+      this.player.maxHp += gs.maxHp;
+      this.player.hp = this.player.maxHp;
+    }
+    if (gs.maxMana > 0) {
+      this.player.maxMana += gs.maxMana;
+      this.player.mana = this.player.maxMana;
+    }
   }
 
   public startNewRun(skipPrologue = false): void {
@@ -298,6 +339,27 @@ export class GameEngine {
     }
     sound.setBossMode(false);
     sound.play('portal');
+    this.emitUi();
+  }
+
+  /**
+   * Jump directly into any Act Warden's Story Cutscene + Live 3D Boss Encounter
+   * (Verdant Colossus = 0, Pyroclast = 1, Aeternus = 2), equipping Kaelen cleanly if starting from Title!
+   */
+  public enterBossChallenge(actIndex: 0 | 1 | 2): void {
+    if (this.mode !== 'playing') {
+      this.startNewRun(true);
+    }
+    this.floor = actIndex + 1;
+    this.roomIndex = this.roomsPerFloor - 1;
+    this.pendingModal = null;
+    this.paused = false;
+    // Ensure Kaelen is combat-ready for an epic boss duel
+    this.player.hp = this.player.maxHp;
+    this.player.mana = this.player.maxMana;
+    this.player.stamina = this.player.maxStamina;
+    this.player.flasks = this.player.maxFlasks;
+    this.buildRoom('boss', true);
     this.emitUi();
   }
 
@@ -362,31 +424,199 @@ export class GameEngine {
     }
   }
 
+  public getGearMasteryXp(gearId: string): number {
+    return this.meta.gearMastery[gearId] ?? 0;
+  }
+
+  public getGearMasteryRank(gearId: string): number {
+    return getMasteryRank(this.getGearMasteryXp(gearId));
+  }
+
+  public hasMastery(gearId: string, minRank: number): boolean {
+    return this.getGearMasteryRank(gearId) >= minRank;
+  }
+
+  public hasEquipped(gearId: string): boolean {
+    const eq = this.player.equipped;
+    return eq.weapon === gearId || eq.helm === gearId || eq.armor === gearId || eq.cloak === gearId;
+  }
+
+  public getActiveResonances(): GearResonanceDef[] {
+    return getActiveResonances(this.player.equipped);
+  }
+
+  public hasResonance(id: GearResonanceDef['id']): boolean {
+    return this.getActiveResonances().some((r) => r.id === id);
+  }
+
+  public getVisualLoadout(): { equipped: Record<GearSlot, string>; hidden: Record<GearSlot, boolean> } {
+    const p = this.player;
+    return {
+      equipped: {
+        weapon: p.cosmeticEquipped.weapon ?? p.equipped.weapon,
+        helm: p.cosmeticEquipped.helm ?? p.equipped.helm,
+        armor: p.cosmeticEquipped.armor ?? p.equipped.armor,
+        cloak: p.cosmeticEquipped.cloak ?? p.equipped.cloak,
+      },
+      hidden: { ...p.hiddenSlots },
+    };
+  }
+
+  public setCosmeticGear(slot: GearSlot, gearId: string | null): boolean {
+    if (gearId !== null) {
+      const item = GEAR_MAP[gearId];
+      if (!item || item.slot !== slot || !this.player.ownedGear.includes(gearId)) return false;
+    }
+    this.player.cosmeticEquipped[slot] = gearId;
+    this.meta.cosmeticEquipped[slot] = gearId;
+    if (gearId !== null) {
+      this.player.hiddenSlots[slot] = false;
+      this.meta.hiddenSlots[slot] = false;
+    }
+    saveMeta(this.meta);
+    sound.play('click');
+    this.emitUi();
+    return true;
+  }
+
+  public toggleHideSlot(slot: GearSlot): boolean {
+    const next = !this.player.hiddenSlots[slot];
+    this.player.hiddenSlots[slot] = next;
+    this.meta.hiddenSlots[slot] = next;
+    saveMeta(this.meta);
+    sound.play('click');
+    this.emitUi();
+    return next;
+  }
+
   public getGearStats() {
     const sum = {
       swordDmg: 0,
       skillPower: 0,
       maxHp: 0,
+      maxMana: 0,
       damageReduce: 0,
       critChance: 0,
+      critDamage: 0,
       cdr: 0,
       manaRegen: 0,
+      attackSpeed: 0,
       reachMult: 0,
       poiseMult: 0,
       moveSpeed: 0,
+      dashCdr: 0,
+      parryWindow: 0,
+      flaskPower: 0,
+      goldGain: 0,
+      xpGain: 0,
       roomShield: 0,
       lifestealOnCrit: 0,
+      thornsDmg: 0,
+      manaOnHit: 0,
     };
-    for (const slot of ['weapon', 'helm', 'armor', 'cloak'] as GearSlot[]) {
-      const item = GEAR_MAP[this.player.equipped[slot]];
-      if (!item) continue;
-      for (const [k, v] of Object.entries(item.stats)) {
-        if (typeof v === 'number') {
+    const addStats = (s?: Partial<typeof sum>) => {
+      if (!s) return;
+      for (const [k, v] of Object.entries(s)) {
+        if (typeof v === 'number' && k in sum) {
           (sum as Record<string, number>)[k] += v;
         }
       }
+    };
+
+    for (const slot of ['weapon', 'helm', 'armor', 'cloak'] as GearSlot[]) {
+      const item = GEAR_MAP[this.player.equipped[slot]];
+      if (!item) continue;
+      addStats(item.stats);
+      const rank = this.getGearMasteryRank(item.id);
+      for (const tech of item.masteries) {
+        if (rank >= tech.rank && tech.bonusStats) {
+          addStats(tech.bonusStats);
+        }
+      }
     }
+
+    for (const res of this.getActiveResonances()) {
+      addStats(res.bonusStats);
+    }
+
     return sum;
+  }
+
+  private applyGearStatDeltas(prev: { maxHp: number; maxMana: number }): void {
+    const next = this.getGearStats();
+    const deltaHp = next.maxHp - prev.maxHp;
+    if (deltaHp !== 0) {
+      this.player.maxHp = Math.max(45, this.player.maxHp + deltaHp);
+      this.player.hp = clamp(this.player.hp + Math.max(0, deltaHp), 1, this.player.maxHp);
+    }
+    const deltaMp = next.maxMana - prev.maxMana;
+    if (deltaMp !== 0) {
+      this.player.maxMana = Math.max(40, this.player.maxMana + deltaMp);
+      this.player.mana = clamp(this.player.mana + Math.max(0, deltaMp), 0, this.player.maxMana);
+    }
+  }
+
+  public gainEquippedMasteryXp(amount: number): void {
+    if (amount <= 0) return;
+    const mult = this.hasResonance('covenant_vanguard') ? 1.3 : 1.0;
+    const gain = Math.max(1, Math.round(amount * mult));
+    const prev = this.getGearStats();
+    let rankedUp = false;
+    for (const slot of ['weapon', 'helm', 'armor', 'cloak'] as GearSlot[]) {
+      const id = this.player.equipped[slot];
+      const item = GEAR_MAP[id];
+      if (!item) continue;
+      const beforeRank = this.getGearMasteryRank(id);
+      if (beforeRank >= MAX_MASTERY_RANK) continue;
+      const nextXp = Math.min(MASTERY_XP_THRESHOLDS[MAX_MASTERY_RANK], (this.meta.gearMastery[id] ?? 0) + gain);
+      this.meta.gearMastery[id] = nextXp;
+      const afterRank = getMasteryRank(nextXp);
+      if (afterRank > beforeRank) {
+        rankedUp = true;
+        const unlocked = item.masteries.find((m) => m.rank === afterRank);
+        this.addFloatingText(
+          this.player.x,
+          this.player.y - 24,
+          unlocked ? `HONED R${afterRank}: ${unlocked.name}!` : `${item.name.toUpperCase()} RANK ${afterRank}!`,
+          '#fde047',
+          1.2
+        );
+        this.spawnRing(this.player.x, this.player.y, 48, '#fde047', 0.35, 2.5);
+        sound.play('levelup');
+      }
+    }
+    if (rankedUp) {
+      this.applyGearStatDeltas(prev);
+    }
+    saveMeta(this.meta);
+  }
+
+  public honeGear(gearId: string): boolean {
+    const item = GEAR_MAP[gearId];
+    if (!item || !this.player.ownedGear.includes(gearId)) return false;
+    const curRank = this.getGearMasteryRank(gearId);
+    if (curRank >= MAX_MASTERY_RANK) return false;
+    const cost = getHoneGoldCost(curRank);
+    if (this.player.gold < cost) return false;
+
+    const prev = this.getGearStats();
+    this.player.gold -= cost;
+    const nextRank = curRank + 1;
+    this.meta.gearMastery[gearId] = MASTERY_XP_THRESHOLDS[nextRank];
+    saveMeta(this.meta);
+    this.applyGearStatDeltas(prev);
+
+    const unlocked = item.masteries.find((m) => m.rank === nextRank);
+    this.addFloatingText(
+      this.player.x,
+      this.player.y - 22,
+      unlocked ? `TECHNIQUE HONED: ${unlocked.name}!` : `HONED ${item.name} R${nextRank}!`,
+      '#fde047',
+      1.2
+    );
+    sound.play('levelup');
+    this.emitUi();
+    return true;
   }
 
   public getActiveDye() {
@@ -419,13 +649,17 @@ export class GameEngine {
   public equipGear(gearId: string): boolean {
     const item = GEAR_MAP[gearId];
     if (!item || !this.player.ownedGear.includes(gearId)) return false;
-    const prevBonusHp = this.getGearStats().maxHp;
+    const prev = this.getGearStats();
+    const prevRes = new Set(this.getActiveResonances().map((r) => r.id));
     this.player.equipped[item.slot] = gearId;
-    const nextBonusHp = this.getGearStats().maxHp;
-    const deltaHp = nextBonusHp - prevBonusHp;
-    if (deltaHp !== 0) {
-      this.player.maxHp = Math.max(45, this.player.maxHp + deltaHp);
-      this.player.hp = clamp(this.player.hp + Math.max(0, deltaHp), 1, this.player.maxHp);
+    this.applyGearStatDeltas(prev);
+
+    // Announce newly activated Gear Resonances!
+    for (const r of this.getActiveResonances()) {
+      if (!prevRes.has(r.id)) {
+        this.addFloatingText(this.player.x, this.player.y - 26, `RESONANCE: ${r.name}!`, r.color, 1.25);
+        sound.play('levelup');
+      }
     }
     sound.play('click');
     this.emitUi();
@@ -497,15 +731,45 @@ export class GameEngine {
     if (this.mode !== 'playing' || this.paused || this.pendingModal || this.activeCutscene) return false;
     const p = this.player;
     if (p.flasks <= 0 || p.flaskCooldown > 0 || p.hp >= p.maxHp) return false;
+    const g = this.getGearStats();
     p.flasks -= 1;
     p.flaskCooldown = 1.0;
-    const healPct = this.hasPact('executioner_vow') ? 0.27 : 0.38;
-    const amount = Math.round(p.maxHp * healPct);
+    const basePct = this.hasPact('executioner_vow') ? 0.27 : 0.38;
+    const amount = Math.round(p.maxHp * basePct * (1 + g.flaskPower));
     p.hp = Math.min(p.maxHp, p.hp + amount);
-    p.invulnTimer = Math.max(p.invulnTimer, 0.38);
-    this.spawnRing(p.x, p.y, 34, '#4ade80', 0.3, 2.5);
-    this.burstParticles(p.x, p.y, 16, '#4ade80', 95);
+    p.invulnTimer = Math.max(p.invulnTimer, 0.42);
+    this.spawnRing(p.x, p.y, 36, '#4ade80', 0.32, 2.5);
+    this.burstParticles(p.x, p.y, 18, '#4ade80', 100);
     this.addFloatingText(p.x, p.y - 16, `FLASK +${amount} HP`, '#4ade80', 1.15);
+
+    // Sanctum Sentinel Plate R5: Unbreakable Bastion (+30 Shield on Flask)
+    if (this.hasEquipped('arm_sanctum_plate') && this.hasMastery('arm_sanctum_plate', 5)) {
+      p.shield = Math.min(p.maxHp * 0.65, p.shield + 30);
+    }
+
+    // Phoenix Sovereign Cape Passive: Solar Updraft (destroys nearby bullets & scorches foes!)
+    if (this.hasEquipped('clk_phoenix_cape')) {
+      const rad = this.hasResonance('phoenix_furnace') ? 86 : 64;
+      this.spawnRing(p.x, p.y, rad, '#fb923c', 0.36, 3.2);
+      this.burstParticles(p.x, p.y, 24, '#fb923c', 150);
+      this.projectiles = this.projectiles.filter((pr) => pr.fromPlayer || dist(p.x, p.y, pr.x, pr.y) > rad);
+      for (const e of [...this.enemies]) {
+        if (dist(p.x, p.y, e.x, e.y) <= rad + e.r) {
+          e.status.burn = Math.max(e.status.burn, 4.0);
+          e.status.burnDps = Math.max(e.status.burnDps, 12 * this.getSkillPower());
+          this.damageEnemy(e, 26 * this.getSkillPower(), false, 'solar', 0, 0, { poiseDmg: 14, ignoreShield: true });
+        }
+      }
+      if (this.hasMastery('clk_phoenix_cape', 3) || this.hasResonance('phoenix_furnace')) {
+        p.mana = Math.min(p.maxMana, p.mana + 30);
+        for (const id of Object.keys(p.cooldowns) as SkillId[]) {
+          p.cooldowns[id] = Math.max(0, p.cooldowns[id] - 2.0);
+        }
+      }
+    } else if (this.hasResonance('phoenix_furnace')) {
+      p.mana = Math.min(p.maxMana, p.mana + 30);
+    }
+
     sound.play('flask');
     this.emitUi();
     return true;
@@ -519,12 +783,26 @@ export class GameEngine {
     if (this.hasRelic('hourglass')) mult += 0.2;
     if (this.hasPact('glass_clock')) mult += 0.38;
     if (this.isInsideOwnChrono(p.x, p.y) && this.hasEvo('chrono_haste')) mult += 0.22;
+    if (this.hasEquipped('arm_sovereign_aegis') && this.hasMastery('arm_sovereign_aegis', 3) && p.shield > 0) mult += 0.15;
+    return mult;
+  }
+
+  public getAttackSpeedScale(): number {
+    const p = this.player;
+    const g = this.getGearStats();
+    let mult = 1 + g.attackSpeed;
+    if (p.dashBuffTimer > 0) mult += 0.2;
+    if (p.flurryTimer > 0) mult += 0.45;
+    if (this.isInsideOwnChrono(p.x, p.y) && this.hasEvo('chrono_haste')) mult += 0.3;
+    if (this.hasEquipped('arm_obsidian_drake') && this.hasMastery('arm_obsidian_drake', 5) && p.hp < p.maxHp * 0.5) mult += 0.2;
     return mult;
   }
 
   public getDamageGlobalMult(): number {
+    const p = this.player;
     let m = 1 + this.meta.blessings.edge * 0.09;
     if (this.hasPact('blood_oath')) m *= 1.4;
+    if (this.hasEquipped('arm_sovereign_aegis') && this.hasMastery('arm_sovereign_aegis', 3) && p.shield > 0) m *= 1.18;
     return m;
   }
 
@@ -546,6 +824,7 @@ export class GameEngine {
       (1 + p.passives.blademaster * 0.14 + g.swordDmg + (p.origin === 'oath_vengeance' ? 0.14 : 0)) *
       this.getDamageGlobalMult();
     if (this.hasRelic('whetstone')) dmg *= 1.15;
+    if (this.hasEquipped('arm_obsidian_drake') && this.hasMastery('arm_obsidian_drake', 5) && p.hp < p.maxHp * 0.5) dmg *= 1.28;
     return dmg;
   }
 
@@ -554,8 +833,15 @@ export class GameEngine {
     const g = this.getGearStats();
     let c = 0.11 + p.passives.blademaster * 0.05 + g.critChance + (p.origin === 'oath_vengeance' ? 0.1 : 0);
     if (this.isInsideOwnChrono(p.x, p.y) && this.hasEvo('chrono_haste')) c += 0.2;
-    if (p.parryRiposteTimer > 0) c = 1;
+    if (p.dashBuffTimer > 0 && this.hasEquipped('hlm_tempest_visor') && this.hasMastery('hlm_tempest_visor', 5)) c += 0.15;
+    if (p.parryRiposteTimer > 0 || p.flurryTimer > 0) c = 1;
     return Math.min(1, c);
+  }
+
+  public getCritDamageMult(): number {
+    const g = this.getGearStats();
+    const base = this.hasPact('executioner_vow') ? 2.1 : 1.65;
+    return base + g.critDamage;
   }
 
   public isInsideOwnChrono(x: number, y: number): boolean {
@@ -970,21 +1256,20 @@ export class GameEngine {
     const p = this.player;
     if (p.attackCooldown > 0) return false;
 
-    const inChrono = this.isInsideOwnChrono(p.x, p.y);
-    const haste = inChrono ? (this.hasEvo('chrono_haste') ? 1.62 : 1.32) : 1.0;
+    const atkSpd = this.getAttackSpeedScale();
     const g = this.getGearStats();
     const dye = this.getActiveDye();
     const wpn = GEAR_MAP[p.equipped.weapon];
 
     p.comboStep = (p.comboStep % 3) + 1;
     p.comboResetTimer = 0.85;
-    p.attackCooldown = (p.comboStep === 3 ? 0.36 : 0.24) / haste;
+    p.attackCooldown = (p.comboStep === 3 ? 0.35 : 0.23) / atkSpd;
     p.attackSwingTimer = 0.22;
     p.attackSwingDir = p.comboStep === 2 ? -1 : 1;
 
     const angle = p.aimAngle;
-    const baseReach = (p.comboStep === 3 ? 42 : 34) * (1 + g.reachMult) * (this.hasRelic('whetstone') ? 1.2 : 1);
-    const span = p.comboStep === 3 ? Math.PI * 1.15 : Math.PI * 0.78;
+    const baseReach = (p.comboStep === 3 ? 44 : 36) * (1 + g.reachMult) * (this.hasRelic('whetstone') ? 1.2 : 1);
+    const span = p.comboStep === 3 ? Math.PI * 1.15 : Math.PI * 0.82;
     const stepMult = p.comboStep === 3 ? 1.45 : p.comboStep === 2 ? 1.12 : 1.0;
     const dmg = this.getSwordDamage() * stepMult;
     const poiseDmg = (p.comboStep === 3 ? 20 : 8) * (1 + g.poiseMult) * (this.hasRelic('whetstone') ? 1.3 : 1);
@@ -993,7 +1278,11 @@ export class GameEngine {
     p.vy += Math.sin(angle) * (p.comboStep === 3 ? 88 : 50);
 
     const slashColor =
-      p.parryRiposteTimer > 0 ? '#fde047' : p.comboStep === 3 ? '#fbbf24' : wpn?.energyColor ?? dye.bladeGlow;
+      p.parryRiposteTimer > 0 || p.flurryTimer > 0
+        ? '#fde047'
+        : p.comboStep === 3
+          ? '#fbbf24'
+          : wpn?.energyColor ?? dye.bladeGlow;
 
     this.slashes.push({
       x: p.x + Math.cos(angle) * 6,
@@ -1024,7 +1313,24 @@ export class GameEngine {
       });
       if (dealt > 0) {
         hitAny = true;
-        p.mana = Math.min(p.maxMana, p.mana + (this.hasRelic('mana_conduit') ? 7 : 4));
+        p.hitCounter += 1;
+        p.mana = Math.min(p.maxMana, p.mana + (this.hasRelic('mana_conduit') ? 7 : 4) + g.manaOnHit);
+
+        // Tempest Knight Visor Passive: Static Overclock (every 4th hit, or every 3rd hit at Mastery R3)
+        if (this.hasEquipped('hlm_tempest_visor')) {
+          const every = this.hasMastery('hlm_tempest_visor', 3) ? 3 : 4;
+          if (p.hitCounter % every === 0) {
+            const jumps = this.hasMastery('hlm_tempest_visor', 3) ? 4 : 2;
+            this.fireChainLightning(e.x, e.y, dmg * 0.68, jumps);
+          }
+        }
+
+        // Frostbite Odachi R5 Mastery: Absolute Zero iai (crit chills/freezes + mana)
+        if (isCrit && this.hasEquipped('wpn_frost_odachi') && this.hasMastery('wpn_frost_odachi', 5)) {
+          e.status.freeze = Math.max(e.status.freeze, e.isBoss ? 0.35 : 0.9);
+          p.mana = Math.min(p.maxMana, p.mana + 3);
+        }
+
         if (this.hasRelic('frost_crown') && p.comboStep === 3) {
           if (e.status.freeze > 0) {
             this.spawnIceSplinters(e.x, e.y, 4, dmg * 0.5);
@@ -1049,22 +1355,27 @@ export class GameEngine {
     }
 
     if (p.comboStep === 3) {
-      this.projectiles.push({
-        id: this.nextId++,
-        fromPlayer: true,
-        x: p.x + Math.cos(angle) * 14,
-        y: p.y + Math.sin(angle) * 14,
-        vx: Math.cos(angle) * 255,
-        vy: Math.sin(angle) * 255,
-        r: 6,
-        damage: dmg * 0.62,
-        color: '#fbbf24',
-        coreColor: '#ffffff',
-        element: 'chrono',
-        life: 0.42,
-        pierce: 1,
-        homing: false,
-      });
+      const bonusKatanaArc = this.hasEquipped('wpn_rift_katana') && this.hasMastery('wpn_rift_katana', 5);
+      const offsets = bonusKatanaArc ? [-0.14, 0.14] : [0];
+      for (const off of offsets) {
+        const aa = angle + off;
+        this.projectiles.push({
+          id: this.nextId++,
+          fromPlayer: true,
+          x: p.x + Math.cos(aa) * 14,
+          y: p.y + Math.sin(aa) * 14,
+          vx: Math.cos(aa) * 260,
+          vy: Math.sin(aa) * 260,
+          r: 6,
+          damage: dmg * 0.64,
+          color: bonusKatanaArc ? '#38e8ff' : '#fbbf24',
+          coreColor: '#ffffff',
+          element: 'chrono',
+          life: 0.44,
+          pierce: 1,
+          homing: false,
+        });
+      }
     }
 
     if (hitAny && p.parryRiposteTimer > 0) {
@@ -1096,13 +1407,241 @@ export class GameEngine {
     return true;
   }
 
+  // ===================== ACTIVE [G] WEAPON GEAR ARTS =====================
+  public castGearArt(): boolean {
+    if (this.mode !== 'playing' || this.paused || this.pendingModal || this.activeCutscene) return false;
+    const p = this.player;
+    const wpn = GEAR_MAP[p.equipped.weapon];
+    if (!wpn) return false;
+    const art = wpn.ability;
+    const cost = art.manaCost ?? 16;
+    const baseCd = art.cooldown ?? 7.0;
+
+    if (p.gearArtCooldown > 0) return false;
+    if (p.mana < cost) {
+      this.addFloatingText(p.x, p.y - 16, `NEED ${cost} MP FOR ${art.name.toUpperCase()}`, '#94a3b8', 0.85);
+      return false;
+    }
+
+    p.mana -= cost;
+    p.gearArtCooldown = baseCd / this.getCooldownScale();
+    p.gearArtAnim = 0.52;
+    p.attackSwingTimer = 0.28;
+    p.attackSwingDir = 1;
+
+    const power = this.getSkillPower();
+    const dmgBase = this.getSwordDamage() * 1.45 + 14 * power;
+    const angle = p.aimAngle;
+
+    if (art.id === 'art_iaijutsu') {
+      // Iaijutsu Gale Cut: flash lunge + 2 (or 4 at R3) piercing lightning wind crescents!
+      const isR3 = this.hasMastery('wpn_rift_katana', 3);
+      if (isR3) p.invulnTimer = Math.max(p.invulnTimer, 0.36);
+      this.moveCircle(p, Math.cos(angle) * 34, Math.sin(angle) * 34, false);
+      const count = isR3 ? 4 : 2;
+      for (let i = 0; i < count; i++) {
+        const spread = (i - (count - 1) / 2) * 0.22;
+        const a = angle + spread;
+        this.projectiles.push({
+          id: this.nextId++,
+          fromPlayer: true,
+          x: p.x + Math.cos(a) * 14,
+          y: p.y + Math.sin(a) * 14,
+          vx: Math.cos(a) * 310,
+          vy: Math.sin(a) * 310,
+          r: 7,
+          damage: dmgBase * 0.9,
+          color: '#38e8ff',
+          coreColor: '#ffffff',
+          element: 'lightning',
+          life: 0.65,
+          pierce: 4,
+          homing: false,
+        });
+      }
+      this.slashes.push({ x: p.x, y: p.y, angle, radius: 52, span: Math.PI * 1.25, color: '#38e8ff', life: 0.22, maxLife: 0.22, thickness: 8 });
+      if (this.hasResonance('tempest_ronin')) {
+        this.fireChainLightning(p.x, p.y, dmgBase * 0.85, 5);
+      }
+      sound.play('blink');
+    } else if (art.id === 'art_anvil_slam') {
+      // Solar Anvil Slam: earth-shattering molten cleave + huge Poise Break (+ Magma Fissure at R3)!
+      const rad = this.hasResonance('emberlord_juggernaut') ? 96 : 70;
+      const sx = clamp(p.x + Math.cos(angle) * 28, 24, WORLD_W - 24);
+      const sy = clamp(p.y + Math.sin(angle) * 28, 36, WORLD_H - 24);
+      this.spawnRing(sx, sy, rad, '#fb923c', 0.36, 4);
+      this.addDecal(sx, sy, rad * 0.6, 'crack', 0.52);
+      this.burstParticles(sx, sy, 28, '#fb923c', 175);
+      this.shake(0.24, 6);
+      for (const e of [...this.enemies]) {
+        if (dist(sx, sy, e.x, e.y) <= rad + e.r) {
+          e.status.burn = Math.max(e.status.burn, 4.5);
+          e.status.burnDps = Math.max(e.status.burnDps, 12 * power);
+          this.damageEnemy(e, dmgBase * 1.25, true, 'solar', Math.cos(angle) * 140, Math.sin(angle) * 140, {
+            poiseDmg: 58 * (1 + this.getGearStats().poiseMult),
+            ignoreShield: true,
+          });
+        }
+      }
+      if (this.hasMastery('wpn_sunbreaker', 3)) {
+        this.triggerSolarImpact(sx, sy, rad * 0.72, dmgBase * 0.45, power);
+      }
+      sound.play('solar');
+    } else if (art.id === 'art_glacial_waltz') {
+      // Glacial Crescent Waltz: 360° frost cyclone + 6 piercing ice needles!
+      const rad = 74;
+      this.slashes.push({ x: p.x, y: p.y, angle, radius: rad, span: Math.PI * 2, color: '#7dd3fc', life: 0.24, maxLife: 0.24, thickness: 9 });
+      this.spawnRing(p.x, p.y, rad, '#7dd3fc', 0.34, 3);
+      this.spawnIceSplinters(p.x, p.y, 6, dmgBase * 0.55);
+      const isR3 = this.hasMastery('wpn_frost_odachi', 3);
+      if (isR3) p.shield = Math.min(p.maxHp * 0.65, p.shield + 14);
+      for (const e of [...this.enemies]) {
+        if (dist(p.x, p.y, e.x, e.y) <= rad + e.r) {
+          const bonus = isR3 && e.status.freeze > 0 ? 1.45 : 1.0;
+          e.status.freeze = Math.max(e.status.freeze, e.isBoss ? 0.65 : 2.1);
+          this.damageEnemy(e, dmgBase * bonus, false, 'cryo', 0, 0, { poiseDmg: 30, ignoreShield: true });
+        }
+      }
+      sound.play('cryo');
+    } else {
+      // Seventh Hour Sever: X-cross dimensional rift, erases nearby enemy bullets, plants Judgment marks!
+      const rad = 98;
+      this.slashes.push({ x: p.x, y: p.y, angle: angle - 0.55, radius: rad, span: Math.PI * 1.3, color: '#fde047', life: 0.24, maxLife: 0.24, thickness: 8 });
+      this.slashes.push({ x: p.x, y: p.y, angle: angle + 0.55, radius: rad, span: Math.PI * 1.3, color: '#38e8ff', life: 0.24, maxLife: 0.24, thickness: 8 });
+      this.spawnRing(p.x, p.y, rad, '#fde047', 0.38, 3.5);
+      this.projectiles = this.projectiles.filter((pr) => pr.fromPlayer || dist(p.x, p.y, pr.x, pr.y) > rad);
+      const isR5 = this.hasMastery('wpn_aeternus_edge', 5);
+      for (const e of [...this.enemies]) {
+        if (dist(p.x, p.y, e.x, e.y) <= rad + e.r) {
+          this.damageEnemy(e, dmgBase * 1.1, true, 'chrono', 0, 0, { poiseDmg: isR5 ? 54 : 34, ignoreShield: true });
+          e.judgmentTimer = 0.55;
+          e.judgmentDamage = dmgBase * (isR5 ? 1.15 : 0.72);
+        }
+      }
+      if (this.hasMastery('wpn_aeternus_edge', 3)) {
+        for (const sid of Object.keys(p.cooldowns) as SkillId[]) {
+          p.cooldowns[sid] = Math.max(0, p.cooldowns[sid] - 2.5);
+        }
+      }
+      if (this.hasResonance('chrono_archon_regalia')) {
+        this.zones.push({
+          id: this.nextId++,
+          kind: 'chrono',
+          x: p.x,
+          y: p.y,
+          r: 82,
+          life: 3.0,
+          maxLife: 3.0,
+          tickTimer: 0,
+          damage: 0,
+          fused: false,
+        });
+      }
+      sound.play('judgment');
+    }
+
+    this.addFloatingText(p.x, p.y - 22, `⚔ ${art.name.toUpperCase()}!`, art.color, 1.2);
+    this.triggerCinderRetaliation();
+    if (this.hasEquipped('clk_starlight_wings')) {
+      this.fireStarlightBarrage(this.hasResonance('seraph_seventh_hour') ? 8 : 5);
+    }
+    this.gainEquippedMasteryXp(10);
+    this.emitUi();
+    return true;
+  }
+
+  private triggerCinderRetaliation(): void {
+    if (!this.hasEquipped('hlm_ember_crown')) return;
+    const p = this.player;
+    const isR3 = this.hasMastery('hlm_ember_crown', 3);
+    const rad = isR3 ? 78 : 54;
+    const power = this.getSkillPower();
+    this.spawnRing(p.x, p.y, rad, '#fb923c', 0.28, 2.5);
+    this.burstParticles(p.x, p.y, 16, '#fb923c', 135);
+    for (const e of [...this.enemies]) {
+      if (dist(p.x, p.y, e.x, e.y) <= rad + e.r) {
+        e.status.burn = Math.max(e.status.burn, 3.6);
+        e.status.burnDps = Math.max(e.status.burnDps, 10 * power);
+        this.damageEnemy(e, 18 * power, false, 'solar', 0, 0, { poiseDmg: isR3 ? 22 : 8, ignoreShield: true });
+      }
+    }
+  }
+
+  private fireStarlightBarrage(count: number): void {
+    const p = this.player;
+    const pierce = this.hasMastery('clk_starlight_wings', 3) ? 1 : 0;
+    const dmg = 18 * this.getSkillPower();
+    for (let i = 0; i < count; i++) {
+      const a = (i / count) * Math.PI * 2 + this.time;
+      this.projectiles.push({
+        id: this.nextId++,
+        fromPlayer: true,
+        x: p.x + Math.cos(a) * 10,
+        y: p.y + Math.sin(a) * 10,
+        vx: Math.cos(a) * 235,
+        vy: Math.sin(a) * 235,
+        r: 4.5,
+        damage: dmg,
+        color: '#60f3ff',
+        coreColor: '#fde047',
+        element: 'lightning',
+        life: 1.8,
+        pierce,
+        homing: true,
+      });
+    }
+  }
+
+  // ===================== ZELDA JUMP / ASTRAL PARAGLIDER / LOCK-ON =====================
+  public triggerJumpOrGlide(): boolean {
+    if (this.mode !== 'playing' || this.paused || this.pendingModal || this.activeCutscene) return false;
+    const p = this.player;
+    if (p.z <= 0.5) {
+      p.z = 0.6;
+      p.vz = 158;
+      p.gliding = false;
+      this.burstParticles(p.x, p.y, 8, '#38e8ff', 70);
+      sound.play('dash');
+      return true;
+    }
+    if (!p.gliding && p.stamina >= 8) {
+      p.gliding = true;
+      p.vz = Math.max(p.vz, 12);
+      this.spawnRing(p.x, p.y, 26, '#38e8ff', 0.25, 2);
+      sound.play('chrono');
+      return true;
+    }
+    if (p.gliding) {
+      p.gliding = false;
+      return true;
+    }
+    return false;
+  }
+
+  public toggleLockOn(): boolean {
+    if (this.mode !== 'playing' || this.paused || this.pendingModal || this.activeCutscene) return false;
+    const p = this.player;
+    if (p.lockTargetId !== null) {
+      p.lockTargetId = null;
+      sound.play('click');
+      return false;
+    }
+    const boss = this.enemies.find((e) => e.isBoss);
+    const target = boss ?? this.nearestEnemy(p.x, p.y, 340);
+    if (!target) return false;
+    p.lockTargetId = target.id;
+    sound.play('click');
+    return true;
+  }
+
   public triggerParry(): boolean {
     if (this.mode !== 'playing' || this.paused || this.pendingModal) return false;
     const p = this.player;
     if (p.parryCooldown > 0) return false;
-    const win = this.hasRelic('aegis_mirror') ? 0.34 : 0.24;
-    p.parryTimer = win;
-    p.parryCooldown = 1.15;
+    const g = this.getGearStats();
+    const baseWin = this.hasRelic('aegis_mirror') ? 0.34 : 0.24;
+    p.parryTimer = baseWin * (1 + g.parryWindow);
+    p.parryCooldown = 1.12;
     this.spawnRing(p.x, p.y, 24, '#fde047', 0.22, 2);
     sound.play('click');
 
@@ -1142,9 +1681,25 @@ export class GameEngine {
     this.parriesCount += 1;
     p.mana = Math.min(p.maxMana, p.mana + p.maxMana * 0.32);
     p.invulnTimer = Math.max(p.invulnTimer, 0.45);
-    p.parryRiposteTimer = 2.5;
+    p.parryRiposteTimer = this.hasEquipped('hlm_wanderer_hood') && this.hasMastery('hlm_wanderer_hood', 5) ? 4.0 : 2.5;
     p.parryCooldown = 0.22;
     if (this.hasRelic('aegis_mirror')) p.shield = Math.min(p.maxHp * 0.55, p.shield + 16);
+
+    // Wanderer's Hood Passive: Oathkeeper's Focus + R3 Counter-Sight
+    if (this.hasEquipped('hlm_wanderer_hood')) {
+      p.mana = Math.min(p.maxMana, p.mana + 10);
+      p.gearArtCooldown = Math.max(0, p.gearArtCooldown - 1.5);
+      if (this.hasMastery('hlm_wanderer_hood', 3)) {
+        p.shield = Math.min(p.maxHp * 0.65, p.shield + 16);
+      }
+    }
+
+    // Astral Citadel Resonance: Perfect Parries fire 4 homing starlight bolts!
+    if (this.hasResonance('astral_citadel')) {
+      this.fireStarlightBarrage(4);
+    }
+
+    this.gainEquippedMasteryXp(18);
     this.hitStop = 0.085;
     this.shake(0.18, 5);
     this.flash('#fef08a', 0.22);
@@ -1156,26 +1711,85 @@ export class GameEngine {
   }
 
   public triggerDash(): boolean {
-    if (this.mode !== 'playing' || this.paused || this.pendingModal) return false;
+    if (this.mode !== 'playing' || this.paused || this.pendingModal || this.activeCutscene) return false;
     const p = this.player;
     if (p.dashCooldown > 0 || p.dashTimer > 0) return false;
+    const g = this.getGearStats();
 
-    let dx = (this.input.right ? 1 : 0) - (this.input.left ? 1 : 0) + this.input.moveJoyX;
-    let dy = (this.input.down ? 1 : 0) - (this.input.up ? 1 : 0) + this.input.moveJoyY;
-    if (Math.hypot(dx, dy) < 0.1) {
+    // Camera-relative dodge direction (camYaw = 0 matches cardinal N/S/E/W!)
+    const rawX = (this.input.right ? 1 : 0) - (this.input.left ? 1 : 0) + this.input.moveJoyX;
+    const rawY = (this.input.down ? 1 : 0) - (this.input.up ? 1 : 0) + this.input.moveJoyY;
+    let dx = 0;
+    let dy = 0;
+    if (Math.hypot(rawX, rawY) < 0.1) {
       dx = Math.cos(p.aimAngle);
       dy = Math.sin(p.aimAngle);
     } else {
+      const cy = Math.cos(this.input.camYaw);
+      const sy = Math.sin(this.input.camYaw);
+      dx = rawX * cy - rawY * sy;
+      dy = rawX * sy + rawY * cy;
       const m = Math.hypot(dx, dy);
       dx /= m;
       dy /= m;
     }
 
     p.dashTimer = 0.15;
-    p.dashCooldown = this.hasRelic('phase_cloak') ? 0.7 : 0.95;
-    p.invulnTimer = Math.max(p.invulnTimer, 0.22);
-    p.dashVx = dx * 375;
-    p.dashVy = dy * 375;
+    const baseDashCd = this.hasRelic('phase_cloak') ? 0.7 : 0.95;
+    p.dashCooldown = baseDashCd / (1 + g.dashCdr);
+    p.invulnTimer = Math.max(p.invulnTimer, 0.24);
+    p.dashVx = dx * 380;
+    p.dashVy = dy * 380;
+    p.stamina = Math.max(0, p.stamina - 14);
+    p.dashBuffTimer = 2.5;
+
+    // ZELDA FLURRY RUSH: Perfect-timed dodge right next to an enemy bullet or windup attack!
+    const nearThreat =
+      this.projectiles.some((pr) => !pr.fromPlayer && dist(p.x, p.y, pr.x, pr.y) <= 44 + pr.r) ||
+      this.enemies.some((e) => dist(p.x, p.y, e.x, e.y) <= e.r + 36 && (e.telegraphTimer > 0 || e.aiState === 'attack' || e.aiState === 'windup'));
+    if (nearThreat && p.flurryTimer <= 0) {
+      p.flurryTimer = 2.4;
+      this.flash('#38e8ff', 0.2);
+      this.spawnRing(p.x, p.y, 56, '#fde047', 0.35, 3);
+      this.addFloatingText(p.x, p.y - 24, '⚡ FLURRY RUSH!', '#fde047', 1.35);
+      sound.play('parry');
+    }
+
+    // Ashen Warden Brigandine Passive: Nimble Footwork + R3 Skirmisher's Cadence
+    if (this.hasEquipped('arm_ashen_brigandine')) {
+      p.mana = Math.min(p.maxMana, p.mana + 6);
+      if (this.hasMastery('arm_ashen_brigandine', 3)) {
+        p.shield = Math.min(p.maxHp * 0.5, p.shield + 10);
+      }
+    }
+
+    // Horizon Mantle Passive: Stardust Drift (slows & at R3 damages nearby chasers)
+    if (this.hasEquipped('clk_horizon_mantle')) {
+      const dmgDrift = this.hasMastery('clk_horizon_mantle', 3);
+      for (const e of [...this.enemies]) {
+        if (dist(p.x, p.y, e.x, e.y) <= 58 + e.r) {
+          e.status.temporal = Math.max(e.status.temporal, 2.2);
+          if (dmgDrift) this.damageEnemy(e, 18 * this.getSkillPower(), false, 'chrono', 0, 0, { ignoreShield: true });
+        }
+      }
+    }
+
+    // Wraithsilk Phantom Shroud Passive: Phantom Afterstrike
+    if (this.hasEquipped('clk_wraithsilk')) {
+      const isR3 = this.hasMastery('clk_wraithsilk', 3);
+      for (const e of [...this.enemies]) {
+        if (dist(p.x, p.y, e.x, e.y) <= 56 + e.r) {
+          e.status.voidMark = Math.max(e.status.voidMark, 4.5);
+          this.damageEnemy(e, 24 * this.getSkillPower(), isR3, 'void', 0, 0, { poiseDmg: 12, ignoreShield: true });
+          if (isR3) p.mana = Math.min(p.maxMana, p.mana + 8);
+        }
+      }
+    }
+
+    // Starlight Seraph Mantle R5: Supernova Feathers
+    if (this.hasEquipped('clk_starlight_wings') && this.hasMastery('clk_starlight_wings', 5)) {
+      this.fireStarlightBarrage(3);
+    }
 
     if (this.hasRelic('phase_cloak')) {
       const ox = p.x;
@@ -1455,7 +2069,29 @@ export class GameEngine {
       }
     }
 
+    const prevFusions = this.fusionsCount;
     this.checkAndTriggerFusion(skillId, castX, castY);
+    this.triggerCinderRetaliation();
+
+    // Archon's Celestial Diadem Passive: Temporal Echo (30%/R5 50% CD refund + homing chrono shards!)
+    if (this.hasEquipped('hlm_archon_halo')) {
+      const chance = this.hasMastery('hlm_archon_halo', 5) ? 0.5 : 0.3;
+      if (Math.random() < chance) {
+        p.cooldowns[skillId] *= 0.65;
+        const shards = this.hasMastery('hlm_archon_halo', 5) ? 3 : 1;
+        this.fireStarlightBarrage(shards);
+        this.addFloatingText(p.x, p.y - 20, 'TEMPORAL ECHO!', '#fde047', 1.0);
+      }
+    }
+
+    // Starlight Seraph Mantle Passive: Constellation Barrage on Fusion Combo!
+    if (this.fusionsCount > prevFusions && this.hasEquipped('clk_starlight_wings')) {
+      this.fireStarlightBarrage(this.hasResonance('seraph_seventh_hour') ? 8 : 5);
+      this.gainEquippedMasteryXp(20);
+    } else {
+      this.gainEquippedMasteryXp(6);
+    }
+
     this.lastSkillCast = { id: skillId, x: castX, y: castY, timer: 3.6 };
     this.emitUi();
     return true;
@@ -1709,12 +2345,13 @@ export class GameEngine {
       return;
     }
 
-    this.updatePendingSpawns(dt);
+    const worldDt = this.player.flurryTimer > 0 ? dt * 0.25 : dt;
+    this.updatePendingSpawns(worldDt);
     this.updatePlayer(dt);
     this.updateClones(dt);
-    this.updateZones(dt);
-    this.updateEnemies(dt);
-    this.updateProjectiles(dt);
+    this.updateZones(worldDt);
+    this.updateEnemies(worldDt);
+    this.updateProjectiles(worldDt);
     this.updatePickups(dt);
     this.updateVfx(dt);
 
@@ -1773,6 +2410,10 @@ export class GameEngine {
         p.cooldowns[id] = Math.max(0, p.cooldowns[id] - dt * (inChrono && this.hasEvo('chrono_haste') ? 1.22 : 1));
       }
     }
+    p.gearArtCooldown = Math.max(0, p.gearArtCooldown - dt);
+    p.gearArtAnim = Math.max(0, p.gearArtAnim - dt);
+    p.flurryTimer = Math.max(0, p.flurryTimer - dt);
+    p.dashBuffTimer = Math.max(0, p.dashBuffTimer - dt);
     p.attackCooldown = Math.max(0, p.attackCooldown - dt);
     p.attackSwingTimer = Math.max(0, p.attackSwingTimer - dt);
     p.dashCooldown = Math.max(0, p.dashCooldown - dt);
@@ -1788,33 +2429,84 @@ export class GameEngine {
       if (p.comboResetTimer <= 0) p.comboStep = 0;
     }
 
+    // Sovereign Astral Aegis R5: Immortal Bastion (+4 Shield every 3s in combat)
+    if (this.hasEquipped('arm_sovereign_aegis') && this.hasMastery('arm_sovereign_aegis', 5) && !this.roomCleared) {
+      p.shieldRegenTimer += dt;
+      if (p.shieldRegenTimer >= 3.0) {
+        p.shieldRegenTimer = 0;
+        if (p.shield < 45) p.shield = Math.min(45, p.shield + 4);
+      }
+    }
+
     let manaRegen = (4.4 + p.passives.chronomancer * 1.1) * (1 + g.manaRegen) * (inChrono ? 1.35 : 1);
     if (this.hasPact('glass_clock')) manaRegen *= 1.4;
     p.mana = Math.min(p.maxMana, p.mana + manaRegen * dt);
 
-    const worldMx = this.camX + this.input.mouseX;
-    const worldMy = this.camY + this.input.mouseY;
-    p.aimAngle = Math.atan2(worldMy - p.y, worldMx - p.x);
+    // 3D Vertical Jump & Zelda Astral Paraglider Physics
+    if (p.z > 0 || p.vz > 0) {
+      if (p.gliding && p.stamina > 0) {
+        p.stamina = Math.max(0, p.stamina - 16 * dt);
+        p.vz = Math.max(-22, p.vz - 120 * dt);
+        if (p.stamina <= 0) p.gliding = false;
+      } else {
+        p.gliding = false;
+        p.vz -= 440 * dt;
+      }
+      p.z += p.vz * dt;
+      if (p.z <= 0) {
+        p.z = 0;
+        p.vz = 0;
+        p.gliding = false;
+      }
+    }
+
+    // Validate Z-Target Lock-On
+    let lockedEnemy: Enemy | null = null;
+    if (p.lockTargetId !== null) {
+      lockedEnemy = this.enemies.find((e) => e.id === p.lockTargetId) ?? null;
+      if (!lockedEnemy) p.lockTargetId = null;
+    }
 
     if (p.dashTimer > 0) {
       p.dashTimer -= dt;
       this.moveCircle(p, p.dashVx * dt, p.dashVy * dt, false);
       this.afterimages.push({ x: p.x, y: p.y, facingLeft: p.facingX < 0, color: this.getActiveDye().scarfA, life: 0.22, maxLife: 0.22 });
     } else {
-      let mx = (this.input.right ? 1 : 0) - (this.input.left ? 1 : 0) + this.input.moveJoyX;
-      let my = (this.input.down ? 1 : 0) - (this.input.up ? 1 : 0) + this.input.moveJoyY;
-      const mag = Math.hypot(mx, my);
-      const inHazard = this.isInHazard(p.x, p.y, p.r * 0.7);
-      const speedMult = (inHazard ? 0.68 : 1.0) * (1 + g.moveSpeed);
+      const rawX = (this.input.right ? 1 : 0) - (this.input.left ? 1 : 0) + this.input.moveJoyX;
+      const rawY = (this.input.down ? 1 : 0) - (this.input.up ? 1 : 0) + this.input.moveJoyY;
+      const mag = Math.hypot(rawX, rawY);
+      const inHazard = p.z < 10 && this.isInHazard(p.x, p.y, p.r * 0.7);
+      const wantsSprint = this.input.sprint && mag > 0.1 && p.stamina > 4 && !p.gliding;
+      p.sprinting = wantsSprint;
+      if (wantsSprint) {
+        p.stamina = Math.max(0, p.stamina - 22 * dt);
+      } else if (!p.gliding) {
+        p.stamina = Math.min(p.maxStamina, p.stamina + 28 * dt);
+      }
+
+      const dashSpdBuff = p.dashBuffTimer > 0 && this.hasEquipped('hlm_tempest_visor') && this.hasMastery('hlm_tempest_visor', 5) ? 0.15 : 0;
+      const speedMult =
+        (inHazard ? 0.68 : 1.0) *
+        (1 + g.moveSpeed + dashSpdBuff) *
+        (wantsSprint ? 1.32 : 1.0) *
+        (p.gliding ? 1.18 : 1.0);
+
       if (mag > 0.05) {
-        mx /= Math.max(1, mag);
-        my /= Math.max(1, mag);
-        const speed = 130 * haste * speedMult;
+        const cy = Math.cos(this.input.camYaw);
+        const sy = Math.sin(this.input.camYaw);
+        const nx = rawX / Math.max(1, mag);
+        const ny = rawY / Math.max(1, mag);
+        const mx = nx * cy - ny * sy;
+        const my = nx * sy + ny * cy;
+        const speed = 132 * haste * speedMult;
         p.vx += (mx * speed - p.vx) * Math.min(1, dt * 15);
         p.vy += (my * speed - p.vy) * Math.min(1, dt * 15);
         p.facingX = mx;
         p.facingY = my;
-        p.walkCycle += dt * 10 * haste;
+        if (!lockedEnemy) {
+          p.aimAngle = Math.atan2(my, mx);
+        }
+        p.walkCycle += dt * (wantsSprint ? 14 : 10) * haste;
       } else {
         p.vx *= Math.pow(0.001, dt);
         p.vy *= Math.pow(0.001, dt);
@@ -1824,6 +2516,20 @@ export class GameEngine {
       if (inHazard && p.hazardTick <= 0 && p.invulnTimer <= 0) {
         p.hazardTick = 0.55;
         this.damagePlayer(9 + this.floor * 3, p.x, p.y);
+      }
+    }
+
+    // Smooth auto-aim onto Z-targeted enemy (or nearby foe when attacking in 3D!)
+    if (lockedEnemy) {
+      p.aimAngle = Math.atan2(lockedEnemy.y - p.y, lockedEnemy.x - p.x);
+      p.facingX = Math.cos(p.aimAngle);
+      p.facingY = Math.sin(p.aimAngle);
+    } else if (this.input.attack) {
+      const near = this.nearestEnemy(p.x, p.y, 92);
+      if (near) {
+        p.aimAngle = Math.atan2(near.y - p.y, near.x - p.x);
+        p.facingX = Math.cos(p.aimAngle);
+        p.facingY = Math.sin(p.aimAngle);
       }
     }
 
@@ -2304,18 +3010,68 @@ export class GameEngine {
     }
   }
 
+  private announceBossAbility(
+    e: Enemy,
+    name: string,
+    color: string,
+    animKind: NonNullable<Enemy['castAnimKind']>,
+    animDur: number,
+    isUltimate = false
+  ): void {
+    e.activeAbilityName = name;
+    e.activeAbilityColor = color;
+    e.activeAbilityIsUltimate = isUltimate;
+    e.abilityBannerTimer = isUltimate ? 2.6 : 1.9;
+    e.castAnimKind = animKind;
+    e.castAnimTimer = animDur;
+    this.addFloatingText(
+      e.x,
+      e.y - 30,
+      isUltimate ? `✦ ULTIMATE · ${name}` : `⚡ ${name}`,
+      color,
+      isUltimate ? 1.25 : 1.05
+    );
+    if (isUltimate) {
+      this.flash(color, 0.2);
+      this.shake(0.28, 5.2);
+      sound.play('boss');
+    } else {
+      sound.play('chrono');
+    }
+  }
+
   private updateBossAi(e: Enemy, dt: number, tx: number, ty: number, d: number, a: number): void {
     const prevPhase = e.phase;
     const hpFrac = e.hp / e.maxHp;
     e.phase = hpFrac < 0.34 ? 3 : hpFrac < 0.67 ? 2 : 1;
 
+    if (e.abilityBannerTimer && e.abilityBannerTimer > 0) {
+      e.abilityBannerTimer = Math.max(0, e.abilityBannerTimer - dt);
+      if (e.abilityBannerTimer <= 0) {
+        e.activeAbilityName = undefined;
+        e.activeAbilityIsUltimate = false;
+      }
+    }
+    if (e.castAnimTimer && e.castAnimTimer > 0) {
+      e.castAnimTimer = Math.max(0, e.castAnimTimer - dt);
+    }
+
     // Dramatic Phase Shift Transition!
     if (e.phase > prevPhase) {
-      this.spawnRing(e.x, e.y, 130, e.phase === 3 ? '#f43f5e' : '#f5b942', 0.45, 4);
-      this.shake(0.3, 6.5);
-      this.flash(e.phase === 3 ? '#f43f5e' : '#f5b942', 0.24);
-      this.addFloatingText(e.x, e.y - 26, e.phase === 3 ? 'PHASE III · OVERDRIVE!' : 'PHASE II · AWAKENED!', '#fde047', 1.35);
+      this.spawnRing(e.x, e.y, 136, e.phase === 3 ? '#f43f5e' : '#f5b942', 0.48, 4.2);
+      this.shake(0.32, 6.8);
+      this.flash(e.phase === 3 ? '#f43f5e' : '#f5b942', 0.25);
+      this.addFloatingText(
+        e.x,
+        e.y - 26,
+        e.phase === 3 ? 'PHASE III · ASTRAL OVERDRIVE!' : 'PHASE II · AWAKENED POWER!',
+        '#fde047',
+        1.35
+      );
       sound.play('boss');
+      // Immediately queue the Boss's Signature Ultimate Power on Phase Shift!
+      e.bossAttackIndex = 3;
+      e.aiTimer = Math.min(e.aiTimer, 0.35);
       // Summon 2 minions via Rift Spawn Runes on Phase 2/3!
       for (let m = 0; m < 2; m++) {
         const pos = this.findSafeSpot(72, WORLD_W - 72, 72, WORLD_H - 120, 75);
@@ -2336,39 +3092,109 @@ export class GameEngine {
     }
 
     const stride = d > 62 ? 1.0 : 0.4;
-    this.moveCircle(e, Math.cos(a) * e.speed * (e.phase === 3 ? 1.18 : 1) * stride * dt, Math.sin(a) * e.speed * (e.phase === 3 ? 1.18 : 1) * stride * dt, false);
+    this.moveCircle(
+      e,
+      Math.cos(a) * e.speed * (e.phase === 3 ? 1.18 : 1) * stride * dt,
+      Math.sin(a) * e.speed * (e.phase === 3 ? 1.18 : 1) * stride * dt,
+      false
+    );
 
     if (e.aiTimer <= 0) {
-      const roll = Math.floor(Math.random() * 3);
+      // Deterministic rotating attack cycle so every boss showcases ALL 4 signature abilities!
+      const poolCount = e.phase >= 2 ? 4 : 3;
+      const roll = (e.bossAttackIndex ?? 0) % poolCount;
+      e.bossAttackIndex = (roll + 1) % poolCount;
+
       if (e.kind === 'boss_verdant') {
         if (roll === 0) {
-          this.startTelegraph(e, 'circle', e.x, e.y, e.phase === 3 ? 88 : 76, 0.56);
-          e.aiTimer = 1.6;
+          // POWER: SANCTUM TIDAL SLAM — lifts massive mossy fists high, slams drowned flagstones!
+          this.announceBossAbility(e, 'SANCTUM TIDAL SLAM', '#2dd4bf', 'slam', 0.95);
+          this.startTelegraph(e, 'circle', e.x, e.y, e.phase === 3 ? 92 : 80, 0.62);
+          e.aiTimer = 1.65;
         } else if (roll === 1) {
-          const count = e.phase === 3 ? 16 : e.phase === 2 ? 12 : 9;
+          // SKILL: RUNIC RING BARRAGE — 6 glowing cyan rune rings flare & fire twin-spiral volleys!
+          this.announceBossAbility(e, 'RUNIC RING BARRAGE', '#38e8ff', 'barrage', 1.1);
+          const count = e.phase === 3 ? 16 : e.phase === 2 ? 12 : 10;
           for (let k = 0; k < count; k++) {
-            this.fireEnemyBullet(e.x, e.y, a + (k / count) * Math.PI * 2, 155, e.damage * 0.85, '#2dd4bf', 'void');
+            const ang = a + (k / count) * Math.PI * 2;
+            this.fireEnemyBullet(e.x, e.y, ang, 152, e.damage * 0.84, '#38e8ff', 'void');
+            if (e.phase >= 2 && k % 2 === 0) {
+              this.fireEnemyBullet(e.x, e.y, ang + 0.16, 118, e.damage * 0.72, '#2dd4bf', 'chrono');
+            }
           }
-          e.aiTimer = 1.4;
+          this.spawnRing(e.x, e.y, 76, '#38e8ff', 0.35, 3);
+          e.aiTimer = 1.45;
+        } else if (roll === 2) {
+          // ABILITY: DROWNED RUNE GEYSERS — carves glowing cyan floor runes that erupt in water columns!
+          this.announceBossAbility(e, 'DROWNED RUNE GEYSERS', '#5eead4', 'geysers', 0.95);
+          const gCount = e.phase === 3 ? 5 : e.phase === 2 ? 4 : 3;
+          for (let k = 0; k < gCount; k++) {
+            const ang = (k / gCount) * Math.PI * 2 + this.time * 0.6;
+            const spread = k === 0 ? 0 : 48 + Math.random() * 34;
+            const rx = clamp(tx + Math.cos(ang) * spread, 44, WORLD_W - 44);
+            const ry = clamp(ty + Math.sin(ang) * spread, 56, WORLD_H - 44);
+            this.zones.push({
+              id: this.nextId++,
+              kind: 'pyro_telegraph',
+              x: rx,
+              y: ry,
+              r: 34,
+              life: 0.82,
+              maxLife: 0.82,
+              tickTimer: 0,
+              damage: e.damage,
+              fused: false,
+            });
+          }
+          e.aiTimer = 1.72;
         } else {
-          for (let k = 0; k < (e.phase >= 2 ? 4 : 3); k++) {
-            const rx = clamp(tx + (Math.random() - 0.5) * 95, 44, WORLD_W - 44);
-            const ry = clamp(ty + (Math.random() - 0.5) * 95, 56, WORLD_H - 44);
-            this.zones.push({ id: this.nextId++, kind: 'pyro_telegraph', x: rx, y: ry, r: 34, life: 0.8, maxLife: 0.8, tickTimer: 0, damage: e.damage, fused: false });
+          // ULTIMATE (Phase II+): SIX-RING SEAL PRISON — 6-point cyan sanctuary cage + converging wave!
+          this.announceBossAbility(e, 'SIX-RING SEAL PRISON', '#fde047', 'ultimate', 1.45, true);
+          for (let k = 0; k < 6; k++) {
+            const ang = (k / 6) * Math.PI * 2 + this.time * 0.4;
+            const rx = clamp(tx + Math.cos(ang) * 66, 44, WORLD_W - 44);
+            const ry = clamp(ty + Math.sin(ang) * 66, 56, WORLD_H - 44);
+            this.zones.push({
+              id: this.nextId++,
+              kind: 'pyro_telegraph',
+              x: rx,
+              y: ry,
+              r: 32,
+              life: 0.96,
+              maxLife: 0.96,
+              tickTimer: 0,
+              damage: e.damage * 1.15,
+              fused: false,
+            });
+            this.fireEnemyBullet(e.x, e.y, ang, 145, e.damage * 0.85, '#38e8ff', 'chrono');
           }
-          e.aiTimer = 1.7;
+          this.spawnRing(e.x, e.y, 128, '#38e8ff', 0.5, 4);
+          e.aiTimer = 2.05;
         }
       } else if (e.kind === 'boss_pyroclast') {
         if (roll === 0) {
-          this.startTelegraph(e, 'circle', tx, ty, 68, 0.52);
-          e.aiTimer = 1.5;
+          // SKILL: SEVEN-CROWN METEOR RAIN — raises molten greatsword & rains volcanic impacts!
+          this.announceBossAbility(e, 'SEVEN-CROWN METEOR RAIN', '#fb923c', 'slam', 0.92);
+          this.startTelegraph(e, 'circle', tx, ty, 70, 0.56);
+          for (let k = 0; k < (e.phase >= 2 ? 4 : 2); k++) {
+            const rx = clamp(tx + (Math.random() - 0.5) * 120, 44, WORLD_W - 44);
+            const ry = clamp(ty + (Math.random() - 0.5) * 100, 56, WORLD_H - 44);
+            this.zones.push({ id: this.nextId++, kind: 'pyro_telegraph', x: rx, y: ry, r: 30, life: 0.85, maxLife: 0.85, tickTimer: 0, damage: e.damage, fused: false });
+          }
+          e.aiTimer = 1.58;
         } else if (roll === 1) {
+          // ABILITY: CINDER VORTEX NOVA — double-helix solar flares radiating outward!
+          this.announceBossAbility(e, 'CINDER VORTEX NOVA', '#fde047', 'barrage', 1.05);
           const count = e.phase === 3 ? 18 : e.phase === 2 ? 14 : 10;
           for (let k = 0; k < count; k++) {
-            this.fireEnemyBullet(e.x, e.y, this.time * 1.4 + (k / count) * Math.PI * 2, 172, e.damage * 0.85, '#fb923c', 'solar');
+            const ang = this.time * 1.4 + (k / count) * Math.PI * 2;
+            this.fireEnemyBullet(e.x, e.y, ang, 170, e.damage * 0.86, k % 2 === 0 ? '#fb923c' : '#fde047', 'solar');
           }
-          e.aiTimer = 1.3;
-        } else {
+          this.spawnRing(e.x, e.y, 82, '#fb923c', 0.34, 3);
+          e.aiTimer = 1.38;
+        } else if (roll === 2) {
+          // POWER: MOLTEN CRUCIBLE CROSS — intersects fiery fault-lines across the Forge!
+          this.announceBossAbility(e, 'MOLTEN CRUCIBLE CROSS', '#f97316', 'geysers', 0.95);
           for (let s = -2; s <= 2; s++) {
             this.zones.push({ id: this.nextId++, kind: 'pyro_telegraph', x: clamp(e.x + s * 42, 40, WORLD_W - 40), y: e.y, r: 28, life: 0.78, maxLife: 0.78, tickTimer: 0, damage: e.damage, fused: false });
             if (s !== 0) {
@@ -2376,40 +3202,83 @@ export class GameEngine {
             }
           }
           e.aiTimer = 1.8;
+        } else {
+          // ULTIMATE (Phase II+): CALDERA CATACLYSM — diagonal magma cross + blazing flare ring!
+          this.announceBossAbility(e, 'CALDERA CATACLYSM', '#f43f5e', 'ultimate', 1.45, true);
+          for (let s = -2; s <= 2; s++) {
+            if (s === 0) continue;
+            this.zones.push({ id: this.nextId++, kind: 'pyro_telegraph', x: clamp(e.x + s * 36, 42, WORLD_W - 42), y: clamp(e.y + s * 36, 54, WORLD_H - 42), r: 30, life: 0.86, maxLife: 0.86, tickTimer: 0, damage: e.damage * 1.15, fused: false });
+            this.zones.push({ id: this.nextId++, kind: 'pyro_telegraph', x: clamp(e.x + s * 36, 42, WORLD_W - 42), y: clamp(e.y - s * 36, 54, WORLD_H - 42), r: 30, life: 0.86, maxLife: 0.86, tickTimer: 0, damage: e.damage * 1.15, fused: false });
+          }
+          for (let k = 0; k < 12; k++) {
+            this.fireEnemyBullet(e.x, e.y, (k / 12) * Math.PI * 2, 160, e.damage * 0.9, '#f43f5e', 'solar');
+          }
+          e.aiTimer = 2.05;
         }
       } else {
         if (roll === 0) {
+          // SKILL: SEVENTH HOUR BLINK-SEVER — golden lightning teleport + twin-blade shockwave!
+          this.announceBossAbility(e, 'SEVENTH HOUR BLINK-SEVER', '#f5b942', 'blink', 0.9);
           const nx = clamp(tx + Math.cos(a + Math.PI * 0.5) * 34, 44, WORLD_W - 44);
           const ny = clamp(ty + Math.sin(a + Math.PI * 0.5) * 34, 58, WORLD_H - 44);
-          this.bolts.push({ points: this.jaggedPath(e.x, e.y, nx, ny, 7), color: '#f5b942', life: 0.35, maxLife: 0.35, width: 3 });
+          this.bolts.push({ points: this.jaggedPath(e.x, e.y, nx, ny, 7), color: '#f5b942', life: 0.42, maxLife: 0.42, width: 3.4 });
           e.x = nx;
           e.y = ny;
-          this.startTelegraph(e, 'circle', e.x, e.y, 76, 0.48);
-          e.aiTimer = 1.45;
+          this.startTelegraph(e, 'circle', e.x, e.y, 78, 0.52);
+          e.aiTimer = 1.5;
         } else if (roll === 1) {
+          // POWER: ASTROLABE CLOCKHAND SWEEP — sweeping radial clock-hand waves!
+          this.announceBossAbility(e, 'ASTROLABE CLOCKHAND SWEEP', '#38e8ff', 'barrage', 1.15);
           const arms = e.phase === 3 ? 20 : e.phase === 2 ? 16 : 12;
           for (let k = 0; k < arms; k++) {
             const ang = (k / arms) * Math.PI * 2 + this.time * 0.9;
             this.fireEnemyBullet(e.x, e.y, ang, 168, e.damage * 0.85, k % 2 === 0 ? '#f5b942' : '#38e8ff', 'chrono');
           }
-          e.aiTimer = 1.3;
-        } else {
-          for (let k = 0; k < (e.phase === 3 ? 6 : 4); k++) {
-            const ang = (k / 6) * Math.PI * 2 + this.time;
+          this.spawnRing(e.x, e.y, 92, '#f5b942', 0.36, 3.2);
+          e.aiTimer = 1.38;
+        } else if (roll === 2) {
+          // ABILITY: CHRONO-FRACTURE RINGS — golden-cyan rift zones around Kaelen!
+          this.announceBossAbility(e, 'CHRONO-FRACTURE RINGS', '#c084fc', 'geysers', 0.95);
+          const count = e.phase === 3 ? 6 : 4;
+          for (let k = 0; k < count; k++) {
+            const ang = (k / count) * Math.PI * 2 + this.time;
             this.zones.push({
               id: this.nextId++,
               kind: 'pyro_telegraph',
               x: clamp(tx + Math.cos(ang) * 44, 40, WORLD_W - 40),
               y: clamp(ty + Math.sin(ang) * 44, 56, WORLD_H - 40),
               r: 30,
-              life: 0.78,
-              maxLife: 0.78,
+              life: 0.8,
+              maxLife: 0.8,
               tickTimer: 0,
               damage: e.damage,
               fused: false,
             });
           }
           e.aiTimer = 1.65;
+        } else {
+          // ULTIMATE (Phase II+): FROZEN SECOND · WORLD STOP — chimes the Astral Clock & detonates 6 Judgement Rifts!
+          this.announceBossAbility(e, 'FROZEN SECOND · WORLD STOP', '#fde047', 'ultimate', 1.55, true);
+          for (let k = 0; k < 6; k++) {
+            const ang = (k / 6) * Math.PI * 2 + 0.3;
+            const rx = clamp(tx + Math.cos(ang) * 56, 44, WORLD_W - 44);
+            const ry = clamp(ty + Math.sin(ang) * 56, 56, WORLD_H - 44);
+            this.bolts.push({ points: this.jaggedPath(e.x, e.y, rx, ry, 5), color: '#fde047', life: 0.45, maxLife: 0.45, width: 2.5 });
+            this.zones.push({
+              id: this.nextId++,
+              kind: 'pyro_telegraph',
+              x: rx,
+              y: ry,
+              r: 34,
+              life: 0.98,
+              maxLife: 0.98,
+              tickTimer: 0,
+              damage: e.damage * 1.18,
+              fused: false,
+            });
+          }
+          this.spawnRing(e.x, e.y, 145, '#fde047', 0.55, 4.5);
+          e.aiTimer = 2.15;
         }
       }
     }
@@ -2443,13 +3312,18 @@ export class GameEngine {
   }
 
   private executeBossTelegraph(e: Enemy, _tx: number, _ty: number, _a: number): void {
-    const col = e.kind === 'boss_pyroclast' ? '#fb923c' : e.kind === 'boss_aeternus' ? '#f5b942' : '#2dd4bf';
-    this.addDecal(e.telegraphX, e.telegraphY, e.telegraphRadius * 0.55, 'crack', 0.38);
-    this.spawnRing(e.telegraphX, e.telegraphY, e.telegraphRadius, col, 0.34, 3.5);
-    this.burstParticles(e.telegraphX, e.telegraphY, 24, col, 150);
-    this.shake(0.22, 5.5);
-    if (dist(this.player.x, this.player.y, e.telegraphX, e.telegraphY) <= e.telegraphRadius + this.player.r - 4) {
+    const col = e.kind === 'boss_pyroclast' ? '#fb923c' : e.kind === 'boss_aeternus' ? '#f5b942' : '#38e8ff';
+    this.addDecal(e.telegraphX, e.telegraphY, e.telegraphRadius * 0.58, 'crack', 0.44);
+    this.spawnRing(e.telegraphX, e.telegraphY, e.telegraphRadius, col, 0.4, 4.0);
+    this.spawnRing(e.telegraphX, e.telegraphY, e.telegraphRadius * 0.55, '#ffffff', 0.25, 2.4);
+    this.burstParticles(e.telegraphX, e.telegraphY, 30, col, 165);
+    this.shake(0.26, 6.2);
+    // Jumping/Paragliding high over Sanctum Tidal Slam dodges ground shockwaves (Zelda verticality!)
+    const airborneDodge = e.kind === 'boss_verdant' && this.player.z > 20;
+    if (!airborneDodge && dist(this.player.x, this.player.y, e.telegraphX, e.telegraphY) <= e.telegraphRadius + this.player.r - 4) {
       this.damagePlayer(e.damage, e.x, e.y, e);
+    } else if (airborneDodge && dist(this.player.x, this.player.y, e.telegraphX, e.telegraphY) <= e.telegraphRadius) {
+      this.addFloatingText(this.player.x, this.player.y - 24, 'AERIAL LEAP DODGE!', '#38e8ff', 0.95);
     }
   }
 
@@ -2580,12 +3454,12 @@ export class GameEngine {
     }
 
     let dmg = rawDmg;
-    if (e.status.freeze > 0) dmg *= 1.45;
+    if (e.status.freeze > 0) dmg *= this.hasResonance('winter_sovereign') ? 1.8 : 1.45;
     if (e.status.voidMark > 0) dmg *= 1.2;
     if (e.staggerTimer > 0) dmg *= 1.5;
     if (this.hasRelic('berserker_seal') && (e.hp < e.maxHp * 0.45 || e.staggerTimer > 0)) dmg *= 1.25;
     if (isCrit) {
-      dmg *= this.hasPact('executioner_vow') ? 2.1 : 1.65;
+      dmg *= this.getCritDamageMult();
       if (this.hasPact('executioner_vow')) {
         this.player.mana = Math.min(this.player.maxMana, this.player.mana + 6);
       }
@@ -2609,6 +3483,11 @@ export class GameEngine {
         this.spawnRing(e.x, e.y, e.r + 36, '#fde047', 0.36, 3.5);
         this.burstParticles(e.x, e.y, 24, '#fde047', 160);
         this.addFloatingText(e.x, e.y - e.r - 14, 'STAGGER BREAK! +50% DMG', '#fde047', 1.3);
+        this.gainEquippedMasteryXp(24);
+        if (this.hasResonance('emberlord_juggernaut') || (this.hasEquipped('wpn_sunbreaker') && this.hasMastery('wpn_sunbreaker', 5))) {
+          this.player.shield = Math.min(this.player.maxHp * 0.65, this.player.shield + 18);
+          this.spawnRing(e.x, e.y, 72, '#fb923c', 0.35, 3);
+        }
         sound.play('stagger');
       }
     }
@@ -2631,6 +3510,11 @@ export class GameEngine {
       this.player.hp = Math.min(this.player.maxHp, this.player.hp + 2);
     }
 
+    // Seraph of the Seventh Hour Resonance: Starlight hits heal +2 HP
+    if (element === 'lightning' && this.hasResonance('seraph_seventh_hour')) {
+      this.player.hp = Math.min(this.player.maxHp, this.player.hp + 2);
+    }
+
     const col = isCrit ? '#fde047' : element === 'solar' ? '#fb923c' : element === 'cryo' ? '#7dd3fc' : element === 'lightning' ? '#60f3ff' : element === 'void' ? '#34d399' : '#f8fafc';
     this.addFloatingText(e.x + (Math.random() - 0.5) * 10, e.y - e.r - 4, isCrit ? `${dmg}!` : `${dmg}`, col, isCrit ? 1.2 : 0.95);
     this.burstParticles(e.x, e.y, isCrit ? 9 : 5, col, isCrit ? 110 : 75);
@@ -2639,6 +3523,17 @@ export class GameEngine {
     if (isCrit) {
       const ls = this.getGearStats().lifestealOnCrit;
       if (ls > 0) this.player.hp = Math.min(this.player.maxHp, this.player.hp + ls);
+
+      // Obsidian Drake Cuirass Passive: Dragonblood Furnace + R3 Cinder Leech
+      if (this.hasEquipped('arm_obsidian_drake') && element !== 'solar') {
+        e.status.burn = Math.max(e.status.burn, 3.2);
+        e.status.burnDps = Math.max(e.status.burnDps, 9 * this.getSkillPower());
+        this.spawnRing(e.x, e.y, 34, '#f97316', 0.22, 2);
+        if (this.hasMastery('arm_obsidian_drake', 3)) {
+          this.player.dashCooldown = Math.max(0, this.player.dashCooldown - 0.6);
+        }
+      }
+
       this.hitStop = Math.max(this.hitStop, 0.028);
       this.shake(0.09, 2.5);
       sound.play('crit');
@@ -2677,16 +3572,36 @@ export class GameEngine {
     this.kills += 1;
     this.score += (e.isBoss ? 1800 : e.isElite ? 260 : 75) * (1 + Math.floor(this.comboCount / 10) * 0.25);
 
+    // Award live Gear Mastery XP to all 4 equipped pieces!
+    this.gainEquippedMasteryXp(e.isBoss ? 120 : e.isElite ? 35 : 14);
+
+    // Gear Mastery Kill Triggers
+    if (this.hasEquipped('hlm_archon_halo') && this.hasMastery('hlm_archon_halo', 3)) {
+      this.player.mana = Math.min(this.player.maxMana, this.player.mana + 6);
+      for (const sid of Object.keys(this.player.cooldowns) as SkillId[]) {
+        this.player.cooldowns[sid] = Math.max(0, this.player.cooldowns[sid] - 0.6);
+      }
+    }
+    if (e.status.burn > 0 && this.hasEquipped('hlm_ember_crown') && this.hasMastery('hlm_ember_crown', 5)) {
+      this.player.hp = Math.min(this.player.maxHp, this.player.hp + 4);
+      this.player.mana = Math.min(this.player.maxMana, this.player.mana + 6);
+    }
+    if (e.status.voidMark > 0 && this.hasEquipped('clk_wraithsilk') && this.hasMastery('clk_wraithsilk', 5)) {
+      this.player.dashCooldown = 0;
+    }
+
     if (this.hasRelic('vampiric_fang')) {
       this.player.hp = Math.min(this.player.maxHp, this.player.hp + 3);
     }
 
+    const g = this.getGearStats();
     this.gainXp(e.xpValue);
-    this.pickups.push({ id: this.nextId++, kind: 'gold', x: e.x, y: e.y, vx: (Math.random() - 0.5) * 45, vy: (Math.random() - 0.5) * 45, value: e.goldValue, bob: Math.random() * 6 });
+    const goldDrop = Math.max(1, Math.round(e.goldValue * (1 + g.goldGain)));
+    this.pickups.push({ id: this.nextId++, kind: 'gold', x: e.x, y: e.y, vx: (Math.random() - 0.5) * 45, vy: (Math.random() - 0.5) * 45, value: goldDrop, bob: Math.random() * 6 });
 
     // Elites can drop unowned Runic/Relic custom armor into your Armoury!
     if (e.isElite && Math.random() < 0.48) {
-      const pool = GEAR_CATALOG.filter((g) => (g.rarity === 'runic' || g.rarity === 'relic') && !this.player.ownedGear.includes(g.id));
+      const pool = GEAR_CATALOG.filter((item) => (item.rarity === 'runic' || item.rarity === 'relic') && !this.player.ownedGear.includes(item.id));
       if (pool.length > 0) {
         this.grantGear(pool[Math.floor(Math.random() * pool.length)].id, false);
       }
@@ -2704,7 +3619,7 @@ export class GameEngine {
       this.pickups.push({ id: this.nextId++, kind: 'chest', x: e.x, y: e.y + 8, vx: 0, vy: 0, value: 1, bob: 0 });
 
       // Guaranteed Custom Armoury Boss Trophy Drop (permanently unlocked in your Armoury!)
-      const lockedHighGear = GEAR_CATALOG.filter((g) => (g.rarity === 'mythic' || g.rarity === 'relic') && !this.player.ownedGear.includes(g.id));
+      const lockedHighGear = GEAR_CATALOG.filter((item) => (item.rarity === 'mythic' || item.rarity === 'relic') && !this.player.ownedGear.includes(item.id));
       if (lockedHighGear.length > 0) {
         this.grantGear(lockedHighGear[Math.floor(Math.random() * lockedHighGear.length)].id, true);
       }
@@ -2753,7 +3668,7 @@ export class GameEngine {
     if (p.parryTimer > 0) {
       if (attacker) {
         attacker.status.stun = Math.max(attacker.status.stun, attacker.isBoss ? 0.8 : 2.0);
-        const poiseBonus = p.origin === 'oath_ward' ? 58 : 45;
+        const poiseBonus = (p.origin === 'oath_ward' ? 58 : 45) * (1 + this.getGearStats().poiseMult);
         this.damageEnemy(attacker, this.getSwordDamage() * 1.45, true, 'chrono', (attacker.x - p.x) * 4, (attacker.y - p.y) * 4, {
           poiseDmg: poiseBonus,
           ignoreShield: true,
@@ -2764,9 +3679,12 @@ export class GameEngine {
       return;
     }
 
-    const armorDR = Math.min(0.42, this.getGearStats().damageReduce);
+    const g = this.getGearStats();
+    const drCap = this.hasResonance('astral_citadel') ? 0.58 : 0.45;
+    const armorDR = Math.min(drCap, g.damageReduce);
     let dmg = Math.max(1, Math.round(rawDmg * (1 - armorDR) * (this.hasPact('glass_clock') ? 1.28 : 1)));
     const shownDmg = dmg;
+    const hadShield = p.shield > 0;
     if (p.shield > 0) {
       const absorb = Math.min(p.shield, dmg);
       p.shield -= absorb;
@@ -2780,9 +3698,43 @@ export class GameEngine {
     p.vx += Math.cos(a) * 140;
     p.vy += Math.sin(a) * 140;
     this.shake(0.22, 6);
-    this.flash('#ef4444', 0.28);
+    this.flash('#ef4444', 0.26);
     this.addFloatingText(p.x, p.y - 16, `-${shownDmg}`, '#f87171', 1.15);
     sound.play('hurt');
+
+    // Thorns & Sanctum Sentinel Plate Passive: Tidal Bulwark
+    if (g.thornsDmg > 0 && attacker && attacker.hp > 0) {
+      this.damageEnemy(attacker, g.thornsDmg, false, 'physical', (attacker.x - p.x) * 3, (attacker.y - p.y) * 3, { ignoreShield: true });
+    }
+    if (this.hasEquipped('arm_sanctum_plate')) {
+      this.spawnRing(p.x, p.y, 64, '#2dd4bf', 0.3, 2.8);
+      for (const e of [...this.enemies]) {
+        if (dist(p.x, p.y, e.x, e.y) <= 68 + e.r) {
+          const ea = Math.atan2(e.y - p.y, e.x - p.x);
+          if (this.hasResonance('winter_sovereign')) {
+            e.status.freeze = Math.max(e.status.freeze, e.isBoss ? 0.5 : 1.6);
+          } else if (this.hasMastery('arm_sanctum_plate', 3)) {
+            e.status.temporal = Math.max(e.status.temporal, 1.8);
+          }
+          this.damageEnemy(e, Math.max(16, g.thornsDmg), false, 'cryo', Math.cos(ea) * 140, Math.sin(ea) * 140, { ignoreShield: true });
+        }
+      }
+      if (this.hasMastery('arm_sanctum_plate', 3)) {
+        p.shield = Math.min(p.maxHp * 0.65, p.shield + 12);
+      }
+    }
+
+    // Sovereign Astral Aegis Passive: Astral Bastion golden stun wave when Shield shatters!
+    if (hadShield && p.shield <= 0 && this.hasEquipped('arm_sovereign_aegis')) {
+      this.spawnRing(p.x, p.y, 92, '#fde047', 0.38, 3.5);
+      this.addFloatingText(p.x, p.y - 24, 'ASTRAL BASTION PULSE!', '#fde047', 1.2);
+      for (const e of [...this.enemies]) {
+        if (dist(p.x, p.y, e.x, e.y) <= 96 + e.r) {
+          e.status.stun = Math.max(e.status.stun, e.isBoss ? 0.8 : 1.8);
+          e.status.temporal = Math.max(e.status.temporal, 3.0);
+        }
+      }
+    }
 
     if (p.hp <= 0) {
       if (this.hasRelic('phoenix_ash') && !p.phoenixUsed) {
@@ -2842,7 +3794,8 @@ export class GameEngine {
 
   private gainXp(amount: number): void {
     const p = this.player;
-    p.xp += amount;
+    const g = this.getGearStats();
+    p.xp += Math.max(1, Math.round(amount * (1 + g.xpGain)));
     while (p.xp >= p.xpNext) {
       p.xp -= p.xpNext;
       p.level += 1;
@@ -3540,6 +4493,8 @@ export class GameEngine {
 
   public getSnapshot(): GameSnapshot {
     const bossEnt = this.enemies.find((e) => e.isBoss);
+    const wpn = GEAR_MAP[this.player.equipped.weapon] ?? GEAR_MAP.wpn_rift_katana;
+    const art = wpn.ability;
     return {
       mode: this.mode,
       paused: this.paused,
@@ -3560,8 +4515,23 @@ export class GameEngine {
       comboRank: comboRankFromCount(this.comboCount),
       comboTimer: this.comboTimer,
       elapsedSec: this.elapsedSec,
+      stamina: this.player.stamina,
+      maxStamina: this.player.maxStamina,
+      gliding: this.player.gliding,
+      flurryTimer: this.player.flurryTimer,
+      activeResonances: this.getActiveResonances().map((r) => r.name),
+      gearArt: {
+        id: art.id,
+        name: art.name,
+        color: art.color,
+        cooldown: this.player.gearArtCooldown,
+        maxCooldown: art.cooldown ?? 7.0,
+        manaCost: art.manaCost ?? 16,
+        desc: art.desc,
+      },
       boss: bossEnt
         ? {
+            kind: bossEnt.kind,
             name: this.biome.bossName,
             title: this.biome.bossTitle,
             hp: Math.max(0, Math.round(bossEnt.hp)),
@@ -3570,6 +4540,9 @@ export class GameEngine {
             maxPoise: bossEnt.maxPoise,
             staggerTimer: bossEnt.staggerTimer,
             phase: bossEnt.phase,
+            abilityName: bossEnt.activeAbilityName ?? null,
+            abilityColor: bossEnt.activeAbilityColor ?? '#38e8ff',
+            abilityIsUltimate: Boolean(bossEnt.activeAbilityIsUltimate),
           }
         : null,
       fusionBanner: this.fusionBanner ? { ...this.fusionBanner } : null,

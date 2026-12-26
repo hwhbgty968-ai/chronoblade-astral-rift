@@ -132,6 +132,9 @@ export interface MetaSave {
   blessings: Record<MetaBlessingDef['id'], number>;
   unlockedArmory: string[];
   cutscenesSeen: string[];
+  gearMastery: Record<string, number>;
+  cosmeticEquipped: Record<GearSlot, string | null>;
+  hiddenSlots: Record<GearSlot, boolean>;
 }
 
 export interface StatusEffects {
@@ -152,8 +155,10 @@ export interface ScarfNode {
 export interface Player {
   x: number;
   y: number;
+  z: number;
   vx: number;
   vy: number;
+  vz: number;
   r: number;
   facingX: number;
   facingY: number;
@@ -163,6 +168,12 @@ export interface Player {
   shield: number;
   mana: number;
   maxMana: number;
+  stamina: number;
+  maxStamina: number;
+  gliding: boolean;
+  sprinting: boolean;
+  flurryTimer: number;
+  lockTargetId: number | null;
   flasks: number;
   maxFlasks: number;
   flaskCooldown: number;
@@ -174,8 +185,15 @@ export interface Player {
   weaponTier: number;
   origin: OriginId | null;
   equipped: Record<GearSlot, string>;
+  cosmeticEquipped: Record<GearSlot, string | null>;
+  hiddenSlots: Record<GearSlot, boolean>;
   ownedGear: string[];
   dye: DyeId;
+  gearArtCooldown: number;
+  gearArtAnim: number;
+  hitCounter: number;
+  dashBuffTimer: number;
+  shieldRegenTimer: number;
   comboStep: number;
   comboResetTimer: number;
   attackCooldown: number;
@@ -244,6 +262,13 @@ export interface Enemy {
   telegraphY: number;
   telegraphRadius: number;
   telegraphKind: 'circle' | 'line' | 'cone' | 'ring';
+  activeAbilityName?: string;
+  activeAbilityColor?: string;
+  activeAbilityIsUltimate?: boolean;
+  abilityBannerTimer?: number;
+  castAnimTimer?: number;
+  castAnimKind?: 'slam' | 'barrage' | 'geysers' | 'ultimate' | 'blink';
+  bossAttackIndex?: number;
   hurtFlash: number;
   animTimer: number;
   status: StatusEffects;
@@ -468,6 +493,8 @@ export interface InputState {
   left: boolean;
   right: boolean;
   attack: boolean;
+  sprint: boolean;
+  camYaw: number; // 3D third-person orbit yaw (0 = looking North toward the Great Clock)
   mouseX: number; // world-normalized canvas x (0..480)
   mouseY: number; // world-normalized canvas y (0..270)
   moveJoyX: number;
@@ -494,7 +521,22 @@ export interface GameSnapshot {
   comboRank: string;
   comboTimer: number;
   elapsedSec: number;
+  stamina: number;
+  maxStamina: number;
+  gliding: boolean;
+  flurryTimer: number;
+  activeResonances: string[];
+  gearArt: {
+    id: string;
+    name: string;
+    color: string;
+    cooldown: number;
+    maxCooldown: number;
+    manaCost: number;
+    desc: string;
+  };
   boss: {
+    kind: EnemyKind;
     name: string;
     title: string;
     hp: number;
@@ -503,6 +545,9 @@ export interface GameSnapshot {
     maxPoise: number;
     staggerTimer: number;
     phase: number;
+    abilityName: string | null;
+    abilityColor: string;
+    abilityIsUltimate: boolean;
   } | null;
   fusionBanner: { name: string; desc: string; color: string; timer: number } | null;
   loreToast: { title: string; text: string; timer: number } | null;

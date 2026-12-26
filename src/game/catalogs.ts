@@ -377,6 +377,9 @@ export const DEFAULT_META: MetaSave = {
   blessings: { vitality: 0, flow: 0, edge: 0, fortune: 0, flask: 0, grimoire: 0 },
   unlockedArmory: [],
   cutscenesSeen: [],
+  gearMastery: {},
+  cosmeticEquipped: { weapon: null, helm: null, armor: null, cloak: null },
+  hiddenSlots: { weapon: false, helm: false, armor: false, cloak: false },
 };
 
 const SAVE_KEY = 'chronoblade_astral_rift_v1';
@@ -394,6 +397,9 @@ export function loadMeta(): MetaSave {
       blessings: { ...DEFAULT_META.blessings, ...(parsed.blessings ?? {}) },
       unlockedArmory: Array.isArray(parsed.unlockedArmory) ? parsed.unlockedArmory : [],
       cutscenesSeen: Array.isArray(parsed.cutscenesSeen) ? parsed.cutscenesSeen : [],
+      gearMastery: parsed.gearMastery && typeof parsed.gearMastery === 'object' ? { ...parsed.gearMastery } : {},
+      cosmeticEquipped: { ...DEFAULT_META.cosmeticEquipped, ...(parsed.cosmeticEquipped ?? {}) },
+      hiddenSlots: { ...DEFAULT_META.hiddenSlots, ...(parsed.hiddenSlots ?? {}) },
     };
   } catch {
     return structuredClone(DEFAULT_META);

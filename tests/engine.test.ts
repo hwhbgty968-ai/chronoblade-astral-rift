@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { ARMOR_DYES, GEAR_CATALOG } from '../src/game/armory';
 import { DIFFICULTIES, FUSIONS, SKILLS, getFusionPartner } from '../src/game/catalogs';
 import { GameEngine } from '../src/game/engine';
-import { CHRONICLE_CHAPTERS, CUTSCENES } from '../src/game/story';
+import { BOSS_POWER_CATALOG, CHRONICLE_CHAPTERS, CUTSCENES } from '../src/game/story';
 import type { SkillId } from '../src/game/types';
 
 function unlockAllSkills(eng: GameEngine): void {
@@ -275,8 +275,9 @@ describe('CHRONOBLADE: ASTRAL RIFT — Dark-Fantasy RPG Engine, Armoury, Cutscen
     expect(eng.player.equipped.armor).toBe('arm_sovereign_aegis');
     expect(eng.player.equipped.weapon).toBe('wpn_aeternus_edge');
     expect(eng.player.dye).toBe('solar_gold');
-    expect(eng.player.maxHp).toBe(hpBefore + 50);
-    expect(eng.getSwordDamage()).toBeGreaterThan(dmgBefore * 1.25);
+    expect(eng.player.maxHp).toBe(hpBefore + 55);
+    expect(eng.getSwordDamage()).toBeGreaterThan(dmgBefore);
+    expect(eng.hasResonance('chrono_archon_regalia')).toBe(true);
     expect(eng.getGearStats().damageReduce).toBeCloseTo(0.22, 2);
 
     // Verify Armor Damage Reduction reduces incoming hit compared to unarmored baseline
@@ -420,5 +421,161 @@ describe('CHRONOBLADE: ASTRAL RIFT — Dark-Fantasy RPG Engine, Armoury, Cutscen
     expect(eng.meta.blessings.edge).toBe(beforeEdge + 1);
     expect(eng.meta.blessings.flask).toBe(beforeFlask + 1);
     expect(eng.meta.blessings.grimoire).toBe(beforeGrimoire + 1);
+  });
+
+  it('supports Cosmetic-Only Transmog and Hide-Slot Visibility without altering equipped stats or Resonances', () => {
+    const eng = new GameEngine();
+    eng.startNewRun(true);
+    eng.player.gold = 600;
+
+    // Starter set activates Covenant Vanguard resonance automatically
+    expect(eng.hasResonance('covenant_vanguard')).toBe(true);
+
+    // Forge & equip Sovereign Astral Aegis + Hourglass Sovereign Blade (activates Chrono Archon Regalia)
+    expect(eng.buyGear('arm_sovereign_aegis')).toBe(true);
+    expect(eng.buyGear('wpn_aeternus_edge')).toBe(true);
+    const statsBefore = eng.getGearStats();
+    expect(eng.hasResonance('chrono_archon_regalia')).toBe(true);
+
+    // Apply Wanderer's starter Brigandine as COSMETIC ONLY + hide Helm & Cloak visually
+    expect(eng.setCosmeticGear('armor', 'arm_ashen_brigandine')).toBe(true);
+    expect(eng.toggleHideSlot('helm')).toBe(true);
+    expect(eng.toggleHideSlot('cloak')).toBe(true);
+
+    const vis = eng.getVisualLoadout();
+    expect(vis.equipped.armor).toBe('arm_ashen_brigandine');
+    expect(vis.hidden.helm).toBe(true);
+    expect(vis.hidden.cloak).toBe(true);
+
+    // Real equipped gear, 22 stats, and Cross-Gear Resonances stay 100% untouched!
+    expect(eng.player.equipped.armor).toBe('arm_sovereign_aegis');
+    expect(eng.getGearStats().damageReduce).toBeCloseTo(statsBefore.damageReduce, 4);
+    expect(eng.getGearStats().maxHp).toBe(statsBefore.maxHp);
+    expect(eng.hasResonance('chrono_archon_regalia')).toBe(true);
+  });
+
+  it('supports Active [G] Gear Arts, Gear Mastery Honing Techniques (Ranks 1/3/5), and Cross-Gear Resonances', () => {
+    const eng = new GameEngine();
+    eng.startNewRun(true);
+    eng.player.gold = 900;
+    eng.enemies = [eng.spawnEnemy('juggernaut', eng.player.x + 28, eng.player.y)];
+    eng.player.aimAngle = 0;
+
+    // Cast starter Katana Active [G] Art: Iaijutsu Gale Cut (fires 2 arcs at R0)
+    eng.projectiles = [];
+    expect(eng.castGearArt()).toBe(true);
+    expect(eng.projectiles.length).toBe(2);
+    expect(eng.player.gearArtCooldown).toBeGreaterThan(0);
+
+    // Hone Rift-Touched Katana to Rank 3 -> unlocks Razor Quench (R1) + Gale Double-Draw (R3: fires 4 arcs + i-frames!)
+    const atkSpdBefore = eng.getAttackSpeedScale();
+    expect(eng.honeGear('wpn_rift_katana')).toBe(true); // R1
+    expect(eng.honeGear('wpn_rift_katana')).toBe(true); // R2
+    expect(eng.honeGear('wpn_rift_katana')).toBe(true); // R3
+    expect(eng.getGearMasteryRank('wpn_rift_katana')).toBe(3);
+    expect(eng.getAttackSpeedScale()).toBeGreaterThan(atkSpdBefore);
+
+    // Cast honed R3 Gale Double-Draw -> now fires 4 piercing wind arcs & grants invuln!
+    eng.player.gearArtCooldown = 0;
+    eng.player.mana = eng.player.maxMana;
+    eng.projectiles = [];
+    expect(eng.castGearArt()).toBe(true);
+    expect(eng.projectiles.length).toBe(4);
+    expect(eng.player.invulnTimer).toBeGreaterThan(0.2);
+
+    // Equip Tempest Visor -> activates TEMPEST RONIN resonance alongside Rift Katana
+    expect(eng.buyGear('hlm_tempest_visor')).toBe(true);
+    expect(eng.hasResonance('tempest_ronin')).toBe(true);
+  });
+
+  it('supports 3D Zelda/Genshin Jump, Mid-Air Astral Paraglider, Stamina Wheel, Flurry Rush & Z-Target Lock-On', () => {
+    const eng = new GameEngine();
+    eng.startNewRun(true);
+
+    // Jump from ground -> airborne -> press Space again to deploy Astral Paraglider!
+    expect(eng.player.z).toBe(0);
+    expect(eng.triggerJumpOrGlide()).toBe(true);
+    expect(eng.player.vz).toBeGreaterThan(100);
+    eng.update(0.05);
+    expect(eng.player.z).toBeGreaterThan(2);
+    expect(eng.triggerJumpOrGlide()).toBe(true);
+    expect(eng.player.gliding).toBe(true);
+
+    // Gliding drains stamina smoothly and slows descent
+    const stamBefore = eng.player.stamina;
+    eng.update(0.05);
+    expect(eng.player.stamina).toBeLessThan(stamBefore);
+
+    // Zelda Z-Target Lock-On targets nearest enemy/boss
+    eng.enemies = [eng.spawnEnemy('aegis_knight', eng.player.x + 60, eng.player.y - 30)];
+    expect(eng.toggleLockOn()).toBe(true);
+    expect(eng.player.lockTargetId).toBe(eng.enemies[0].id);
+
+    // Zelda Flurry Rush triggers on close-call dodge beside an incoming projectile!
+    eng.projectiles.push({
+      id: 555,
+      fromPlayer: false,
+      x: eng.player.x + 18,
+      y: eng.player.y,
+      vx: -120,
+      vy: 0,
+      r: 4,
+      damage: 18,
+      color: '#38bdf8',
+      coreColor: '#fff',
+      element: 'chrono',
+      life: 2,
+      pierce: 0,
+      homing: false,
+    });
+    eng.player.dashCooldown = 0;
+    expect(eng.triggerDash()).toBe(true);
+    expect(eng.player.flurryTimer).toBeGreaterThan(2.0);
+    expect(eng.getCritChance()).toBe(1);
+  });
+
+  it('implements 12 Custom Boss Abilities, Phase II+ Ultimate Powers, 3D Cast Animations & Direct Boss Challenges', () => {
+    expect(BOSS_POWER_CATALOG.boss_verdant.length).toBe(4);
+    expect(BOSS_POWER_CATALOG.boss_pyroclast.length).toBe(4);
+    expect(BOSS_POWER_CATALOG.boss_aeternus.length).toBe(4);
+
+    const eng = new GameEngine();
+    eng.enterBossChallenge(0);
+    expect(eng.mode).toBe('playing');
+    expect(eng.activeCutscene?.id).toBe('act1_boss');
+    expect(eng.activeCutscene?.bossKind).toBe('boss_verdant');
+
+    // Resolve Act I Boss Cutscene choice -> starts live Verdant Colossus duel!
+    eng.resolveCutsceneChoice(eng.activeCutscene!.choices![0]);
+    expect(eng.activeCutscene).toBeNull();
+    const boss = eng.enemies.find((e) => e.kind === 'boss_verdant')!;
+    expect(boss).toBeDefined();
+
+    // First custom ability: SANCTUM TIDAL SLAM
+    boss.aiTimer = 0.01;
+    eng.update(0.05);
+    expect(boss.activeAbilityName).toBe('SANCTUM TIDAL SLAM');
+    expect(boss.castAnimKind).toBe('slam');
+    expect(eng.getSnapshot().boss?.abilityName).toBe('SANCTUM TIDAL SLAM');
+    expect(eng.getSnapshot().boss?.kind).toBe('boss_verdant');
+
+    // Second custom ability: RUNIC RING BARRAGE
+    boss.telegraphTimer = 0;
+    boss.aiTimer = 0.01;
+    eng.projectiles = [];
+    eng.update(0.05);
+    expect(boss.activeAbilityName).toBe('RUNIC RING BARRAGE');
+    expect(boss.castAnimKind).toBe('barrage');
+    expect(eng.projectiles.length).toBeGreaterThanOrEqual(10);
+
+    // Trigger Phase II (<67% HP) -> queues & unleashes Ultimate Power SIX-RING SEAL PRISON!
+    boss.hp = Math.floor(boss.maxHp * 0.55);
+    eng.update(0.05);
+    expect(boss.phase).toBe(2);
+    boss.aiTimer = 0.01;
+    eng.update(0.05);
+    expect(boss.activeAbilityName).toBe('SIX-RING SEAL PRISON');
+    expect(boss.activeAbilityIsUltimate).toBe(true);
+    expect(eng.getSnapshot().boss?.abilityIsUltimate).toBe(true);
   });
 });

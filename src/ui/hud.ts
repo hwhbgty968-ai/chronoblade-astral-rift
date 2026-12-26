@@ -1,10 +1,14 @@
-import { PROLOGUE_ART } from '../assets/storyArt';
+import { ACT1_ART, ACT2_ART, ACT3_ART, PROLOGUE_ART } from '../assets/storyArt';
 import {
   ARMOR_DYES,
   GEAR_CATALOG,
   GEAR_MAP,
+  GEAR_RESONANCES,
+  MASTERY_XP_THRESHOLDS,
+  MAX_MASTERY_RANK,
   ORIGINS,
   RARITY_COLOR,
+  getHoneGoldCost,
   type DyeId,
   type GearSlot,
 } from '../game/armory';
@@ -20,27 +24,37 @@ import {
   SKILLS,
   getFusionPartner,
 } from '../game/catalogs';
-import { drawHeroIllustrated, getFlaskIconUri, getSkillIconUri } from '../game/characterArt';
+import { getFlaskIconUri, getSkillIconUri } from '../game/characterArt';
 import type { GameEngine } from '../game/engine';
-import { CHRONICLE_CHAPTERS, type CutsceneScript } from '../game/story';
-import type {
-  DifficultyId,
-  GameSnapshot,
-  MetaBlessingDef,
-  PassiveId,
-  ScarfNode,
-  SkillId,
-} from '../game/types';
+import { ArmoryViewer3D } from '../game/renderer3d';
+import { BOSS_POWER_CATALOG, CHRONICLE_CHAPTERS, type BossKindKey, type CutsceneScript } from '../game/story';
+import type { DifficultyId, EnemyKind, GameSnapshot, MetaBlessingDef, PassiveId, SkillId } from '../game/types';
 
 function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]!));
 }
+
+const GEAR_ART_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><defs><linearGradient id="ga" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#fffbeb"/><stop offset="50%" stop-color="#f5b942"/><stop offset="100%" stop-color="#38e8ff"/></linearGradient></defs><circle cx="24" cy="24" r="21" fill="#131624" stroke="#f5b942" stroke-width="2"/><path d="M36 9L17 28l-5-2-3 3 5 5-4 4 2 2 4-4 5 5 3-3-2-5 19-19V9h-5z" fill="url(#ga)" stroke="#fffbeb" stroke-width="1.1"/><path d="M12 16c6-6 18-6 24 0" fill="none" stroke="#38e8ff" stroke-width="2.2" stroke-linecap="round"/></svg>`;
+const GEAR_ART_URI = `data:image/svg+xml,${encodeURIComponent(GEAR_ART_SVG)}`;
+
+const BOSS_PORTRAIT_MAP: Partial<Record<EnemyKind, string>> = {
+  boss_verdant: ACT1_ART,
+  boss_pyroclast: ACT2_ART,
+  boss_aeternus: ACT3_ART,
+};
 
 const SLOT_LABELS: Record<GearSlot, string> = {
   weapon: 'WEAPONS',
   helm: 'HELMS',
   armor: 'ARMOR',
   cloak: 'CLOAKS',
+};
+
+const HIDE_LABELS: Record<GearSlot, string> = {
+  helm: 'HELM',
+  armor: 'ARMOR',
+  cloak: 'CLOAK',
+  weapon: 'WPN',
 };
 
 const CHAPTER_CUTSCENE_MAP: Record<string, CutsceneScript['id']> = {
@@ -56,12 +70,14 @@ export class HudController {
   private overlayLayer: HTMLElement;
   private touchLayer: HTMLElement;
   private engine: GameEngine;
+  private armory3d = new ArmoryViewer3D();
 
   public skillTreeOpen = false;
   public armoryOpen = false;
   public chroniclesOpen = false;
   public titleBlessingsOpen = false;
   public skillTreeTab: 'evolutions' | 'passives' | 'codex' = 'evolutions';
+  public armoryMainTab: 'gear' | 'masteries' | 'resonances' = 'gear';
   public armorySlotTab: GearSlot = 'weapon';
   public touchForced = false;
 
@@ -69,7 +85,6 @@ export class HudController {
   private lastCutsceneId: string | null = null;
   private cutsceneReplayOnly = false;
   private previewTime = 0;
-  private previewSwingTimer = 0;
 
   // Cached DOM references for 60fps zero-layout-thrash HUD sync
   private elLvl!: HTMLElement;
@@ -86,6 +101,7 @@ export class HudController {
   private elChamberSub!: HTMLElement;
   private elFloorDots!: HTMLElement;
   private elBossWrap!: HTMLElement;
+  private elBossPortrait!: HTMLImageElement;
   private elBossName!: HTMLElement;
   private elBossPhase!: HTMLElement;
   private elBossFill!: HTMLElement;
@@ -93,6 +109,8 @@ export class HudController {
   private elBossPoiseRow!: HTMLElement;
   private elBossPoiseLbl!: HTMLElement;
   private elBossPoiseFill!: HTMLElement;
+  private elBossAbility!: HTMLElement;
+  private lastBossPortraitKind = '';
   private elFusionBanner!: HTMLElement;
   private elFusionTitle!: HTMLElement;
   private elFusionDesc!: HTMLElement;
@@ -118,6 +136,11 @@ export class HudController {
   private elInteractBtn!: HTMLButtonElement;
   private elFlaskBtn!: HTMLButtonElement;
   private elFlaskCount!: HTMLElement;
+  private elGearArtBtn!: HTMLButtonElement;
+  private elGearArtMana!: HTMLElement;
+  private elGearArtCd!: HTMLElement;
+  private elGearArtTitle!: HTMLElement;
+  private elGearArtDesc!: HTMLElement;
 
   private skillSlots: Record<
     SkillId,
@@ -166,7 +189,7 @@ export class HudController {
           </div>
           <span class="tier-badge" id="hud-tier">BLADE T1</span>
         </div>
-        <div style="font-family:var(--mono);font-size:9px;color:var(--text-dim);letter-spacing:0.06em" id="hud-origin">THE LAST CHRONOBLADE</div>
+        <div style="font-family:var(--mono);font-size:8.8px;color:var(--text-dim);letter-spacing:0.05em" id="hud-origin">THE LAST CHRONOBLADE</div>
         <div class="stat-bar">
           <div class="stat-fill hp" id="hud-hp-fill" style="width:100%"></div>
           <div class="stat-fill shield" id="hud-shield-fill" style="width:0%"></div>
@@ -187,18 +210,24 @@ export class HudController {
           <div class="floor-dots" id="hud-floor-dots"></div>
         </div>
         <div class="hud-box boss-bar-wrap" id="hud-boss-wrap" style="display:none">
-          <div class="boss-header">
-            <span class="boss-name" id="hud-boss-name">BOSS</span>
-            <span class="boss-phase" id="hud-boss-phase">PHASE I</span>
+          <div class="boss-bar-layout">
+            <img class="boss-portrait-thumb" id="hud-boss-portrait" src="${ACT1_ART}" alt="Boss Portrait" />
+            <div class="boss-bar-main">
+              <div class="boss-header">
+                <span class="boss-name" id="hud-boss-name">BOSS</span>
+                <span class="boss-phase" id="hud-boss-phase">PHASE I</span>
+              </div>
+              <div class="boss-track">
+                <div class="boss-fill" id="hud-boss-fill" style="width:100%"></div>
+                <div class="stat-label"><span></span><span id="hud-boss-hp">0/0</span></div>
+              </div>
+              <div class="boss-poise-row" id="hud-boss-poise-row">
+                <span class="boss-poise-lbl" id="hud-boss-poise-lbl">POISE</span>
+                <div class="boss-poise-track"><div class="boss-poise-fill" id="hud-boss-poise-fill" style="width:100%"></div></div>
+              </div>
+            </div>
           </div>
-          <div class="boss-track">
-            <div class="boss-fill" id="hud-boss-fill" style="width:100%"></div>
-            <div class="stat-label"><span></span><span id="hud-boss-hp">0/0</span></div>
-          </div>
-          <div class="boss-poise-row" id="hud-boss-poise-row">
-            <span class="boss-poise-lbl" id="hud-boss-poise-lbl">POISE</span>
-            <div class="boss-poise-track"><div class="boss-poise-fill" id="hud-boss-poise-fill" style="width:100%"></div></div>
-          </div>
+          <div class="boss-ability-callout" id="hud-boss-ability" style="display:none">⚡ SANCTUM TIDAL SLAM</div>
         </div>
         <div class="fusion-banner" id="hud-fusion-banner" style="display:none">
           <div class="fusion-title" id="hud-fusion-title"></div>
@@ -227,9 +256,9 @@ export class HudController {
           <button class="hud-btn" id="btn-pause" title="Pause [P / Esc]">II</button>
         </div>
         <div class="hud-rpg-row">
-          <button class="hud-btn armory-btn" id="btn-armory" title="Custom Armoury, Gear & Dyes [I]">ARMOURY [I]</button>
+          <button class="hud-btn armory-btn" id="btn-armory" title="3D Custom Armoury, Transmog, Honing & Resonances [I]">ARMOURY [I]</button>
           <button class="hud-btn" id="btn-skills" title="Skill Evolutions & Masteries [T]">SKILLS [T]</button>
-          <button class="hud-btn" id="btn-lore" title="Lore Chronicles & Cutscenes [L]">LORE [L]</button>
+          <button class="hud-btn" id="btn-lore" title="Lore Chronicles, Cutscenes & Boss Trials [L]">LORE [L]</button>
         </div>
         <div class="hud-box combo-box" id="hud-combo-box" style="display:none">
           <div class="combo-rank" id="hud-combo-rank">D</div>
@@ -241,13 +270,25 @@ export class HudController {
       <div class="hud-bottom">
         <button class="portal-cta" id="btn-interact" style="display:none">[E] INTERACT</button>
         <div class="hud-box skill-bar" id="hud-skill-bar">
-          <button class="flask-slot" id="btn-flask" title="Crimson Astral Flask [H] — Restore 38% Max HP + brief invulnerability">
+          <button class="flask-slot" id="btn-flask" title="Crimson Astral Flask [H] — Restore HP + brief invulnerability">
             <span class="flask-key">H</span>
             <img class="flask-icon" src="${getFlaskIconUri()}" alt="Crimson Flask" />
             <span class="flask-count" id="hud-flask-count">2/2</span>
           </button>
+          <button class="gear-art-slot" id="btn-gear-art" title="Active Weapon Gear Art [G]">
+            <span class="skill-badge" style="background:var(--gold);color:#090e18">ART</span>
+            <span class="skill-key">G</span>
+            <img class="skill-icon" src="${GEAR_ART_URI}" alt="Gear Art" />
+            <span class="skill-mana" id="hud-gear-art-mana">14</span>
+            <div class="skill-cd-overlay" id="hud-gear-art-cd" style="display:none"></div>
+            <div class="skill-tooltip">
+              <div class="tt-title" id="hud-gear-art-title" style="color:var(--gold)">Iaijutsu Gale Cut [G]</div>
+              <div class="tt-desc" id="hud-gear-art-desc">Equipped Weapon Signature Art</div>
+              <div class="tt-meta">Hone Weapon Mastery in [I] Armoury to unlock Rank 3 & 5 upgrades!</div>
+            </div>
+          </button>
         </div>
-        <div class="controls-micro">WASD Move · LMB/J Slash · RMB/K Parry · SPACE Dash · H Flask · 1–6 Skills · [I] Armoury · [T] Skills · [L] Lore</div>
+        <div class="controls-micro">WASD Move · SPACE Jump/Glide · SHIFT Sprint/Flurry Dodge · LMB Slash · RMB Parry · G Gear Art · X Lock-On · 1–6 Skills · [I] 3D Armoury</div>
       </div>
     `;
 
@@ -265,6 +306,7 @@ export class HudController {
     this.elChamberSub = this.hudLayer.querySelector('#hud-chamber-sub')!;
     this.elFloorDots = this.hudLayer.querySelector('#hud-floor-dots')!;
     this.elBossWrap = this.hudLayer.querySelector('#hud-boss-wrap')!;
+    this.elBossPortrait = this.hudLayer.querySelector('#hud-boss-portrait')!;
     this.elBossName = this.hudLayer.querySelector('#hud-boss-name')!;
     this.elBossPhase = this.hudLayer.querySelector('#hud-boss-phase')!;
     this.elBossFill = this.hudLayer.querySelector('#hud-boss-fill')!;
@@ -272,6 +314,7 @@ export class HudController {
     this.elBossPoiseRow = this.hudLayer.querySelector('#hud-boss-poise-row')!;
     this.elBossPoiseLbl = this.hudLayer.querySelector('#hud-boss-poise-lbl')!;
     this.elBossPoiseFill = this.hudLayer.querySelector('#hud-boss-poise-fill')!;
+    this.elBossAbility = this.hudLayer.querySelector('#hud-boss-ability')!;
     this.elFusionBanner = this.hudLayer.querySelector('#hud-fusion-banner')!;
     this.elFusionTitle = this.hudLayer.querySelector('#hud-fusion-title')!;
     this.elFusionDesc = this.hudLayer.querySelector('#hud-fusion-desc')!;
@@ -297,8 +340,12 @@ export class HudController {
     this.elInteractBtn = this.hudLayer.querySelector('#btn-interact')!;
     this.elFlaskBtn = this.hudLayer.querySelector('#btn-flask')!;
     this.elFlaskCount = this.hudLayer.querySelector('#hud-flask-count')!;
+    this.elGearArtBtn = this.hudLayer.querySelector('#btn-gear-art')!;
+    this.elGearArtMana = this.hudLayer.querySelector('#hud-gear-art-mana')!;
+    this.elGearArtCd = this.hudLayer.querySelector('#hud-gear-art-cd')!;
+    this.elGearArtTitle = this.hudLayer.querySelector('#hud-gear-art-title')!;
+    this.elGearArtDesc = this.hudLayer.querySelector('#hud-gear-art-desc')!;
 
-    // Wire utility buttons
     this.elArmoryBtn.addEventListener('click', () => this.toggleArmory());
     this.elSkillsBtn.addEventListener('click', () => this.toggleSkillTree());
     this.elLoreBtn.addEventListener('click', () => this.toggleChronicles());
@@ -329,8 +376,12 @@ export class HudController {
       sound.unlock();
       this.engine.useFlask();
     });
+    this.elGearArtBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      sound.unlock();
+      this.engine.castGearArt();
+    });
 
-    // Build 6 Full-HD Vector Medallion Skill Hotbar Slots
     const bar = this.hudLayer.querySelector('#hud-skill-bar')!;
     for (const sk of SKILLS) {
       const btn = document.createElement('button');
@@ -369,8 +420,9 @@ export class HudController {
     this.touchLayer.innerHTML = `
       <div class="joy-base" id="touch-joy"><div class="joy-knob" id="touch-knob"></div></div>
       <div class="touch-action-pad">
-        <button class="touch-btn" id="touch-flask" style="border-color:#fb7185;color:#fda4af">FLASK</button>
-        <button class="touch-btn" id="touch-dash">DASH</button>
+        <button class="touch-btn" id="touch-jump" style="border-color:#38e8ff;color:#67e8f9">GLIDE</button>
+        <button class="touch-btn" id="touch-art" style="border-color:#f5b942;color:#fde047">ART</button>
+        <button class="touch-btn" id="touch-dash">DODGE</button>
         <button class="touch-btn" id="touch-parry" style="border-color:#fde047;color:#fde047">PARRY</button>
         <button class="touch-btn atk" id="touch-atk">SLASH</button>
       </div>
@@ -428,9 +480,13 @@ export class HudController {
     atkBtn.addEventListener('pointerup', endAtk);
     atkBtn.addEventListener('pointercancel', endAtk);
 
-    this.touchLayer.querySelector('#touch-flask')!.addEventListener('pointerdown', () => {
+    this.touchLayer.querySelector('#touch-jump')!.addEventListener('pointerdown', () => {
       sound.unlock();
-      this.engine.useFlask();
+      this.engine.triggerJumpOrGlide();
+    });
+    this.touchLayer.querySelector('#touch-art')!.addEventListener('pointerdown', () => {
+      sound.unlock();
+      this.engine.castGearArt();
     });
     this.touchLayer.querySelector('#touch-parry')!.addEventListener('pointerdown', () => {
       sound.unlock();
@@ -581,11 +637,7 @@ export class HudController {
     const p = eng.player;
 
     this.previewTime += dt;
-    if (this.previewSwingTimer > 0) {
-      this.previewSwingTimer = Math.max(0, this.previewSwingTimer - dt);
-    }
 
-    // Track cutscene changes so slide index resets cleanly
     const activeCsId = snap.activeCutscene?.id ?? null;
     if (activeCsId !== this.lastCutsceneId) {
       this.lastCutsceneId = activeCsId;
@@ -598,10 +650,16 @@ export class HudController {
     if (snap.mode === 'playing') {
       this.elLvl.textContent = `LV ${p.level}`;
       const wpn = GEAR_MAP[p.equipped.weapon];
-      this.elTier.textContent = wpn ? `${wpn.name.split(' ')[0].toUpperCase()} T${p.weaponTier}` : `BLADE T${p.weaponTier}`;
+      const wRank = eng.getGearMasteryRank(p.equipped.weapon);
+      this.elTier.textContent = `${wpn ? wpn.name.split(' ')[0].toUpperCase() : 'BLADE'} R${wRank}`;
       const originDef = p.origin ? ORIGINS.find((o) => o.id === p.origin) : null;
-      this.elOrigin.textContent = originDef ? `${originDef.title.toUpperCase()} · ${originDef.name.toUpperCase()}` : 'THE LAST CHRONOBLADE';
-      this.elOrigin.style.color = originDef ? originDef.color : 'var(--text-dim)';
+      this.elOrigin.textContent =
+        snap.flurryTimer > 0
+          ? '⚡ FLURRY RUSH ACTIVE!'
+          : originDef
+            ? `${originDef.title.toUpperCase()} · ${originDef.name.toUpperCase()}`
+            : 'THE LAST CHRONOBLADE';
+      this.elOrigin.style.color = snap.flurryTimer > 0 ? '#fde047' : originDef ? originDef.color : 'var(--text-dim)';
 
       const hpPct = Math.max(0, Math.min(100, (p.hp / p.maxHp) * 100));
       const shPct = Math.max(0, Math.min(100, (p.shield / p.maxHp) * 100));
@@ -614,10 +672,17 @@ export class HudController {
       this.elManaText.textContent = `${Math.floor(p.mana)}/${p.maxMana}`;
       this.elXpFill.style.width = `${Math.min(100, (p.xp / p.xpNext) * 100)}%`;
 
-      // Relics & Cursed Pacts strip
-      const relicSig = `${p.relics.join(',')}|${p.pacts.join(',')}`;
+      // Relics, Active Gear Resonances & Cursed Pacts strip
+      const activeRes = eng.getActiveResonances();
+      const relicSig = `${p.relics.join(',')}|${p.pacts.join(',')}|${activeRes.map((r) => r.id).join(',')}`;
       if (relicSig !== this.lastRelicSig) {
         this.lastRelicSig = relicSig;
+        const resHtml = activeRes
+          .map(
+            (r) =>
+              `<span class="relic-pip" style="color:${r.color}" title="RESONANCE · ${escapeHtml(r.name)}: ${escapeHtml(r.desc)}">✦ ${escapeHtml(r.name.split(' ')[0])}</span>`
+          )
+          .join('');
         const relicHtml = p.relics
           .map((rid) => {
             const def = RELICS.find((r) => r.id === rid);
@@ -629,13 +694,12 @@ export class HudController {
           .map((pid) => {
             const def = CURSED_PACTS.find((c) => c.id === pid);
             if (!def) return '';
-            return `<span class="relic-pip" style="color:${def.color}" title="CURSED PACT · ${escapeHtml(def.name)} — ${escapeHtml(def.boon)} / ${escapeHtml(def.curse)}">☠ ${escapeHtml(def.name.split(' ')[0])}</span>`;
+            return `<span class="relic-pip" style="color:${def.color}" title="CURSED PACT · ${escapeHtml(def.name)}">☠ ${escapeHtml(def.name.split(' ')[0])}</span>`;
           })
           .join('');
-        this.elRelics.innerHTML = relicHtml + pactHtml;
+        this.elRelics.innerHTML = resHtml + relicHtml + pactHtml;
       }
 
-      // Chamber header + wave + difficulty + 5-dot progress tracker
       const diffDef = DIFFICULTY_MAP[snap.difficulty];
       const waveSuffix =
         !snap.roomCleared && snap.totalWaves > 1 ? ` · WAVE ${snap.wave}/${snap.totalWaves}` : snap.roomCleared ? ' · CLEAR' : '';
@@ -648,22 +712,18 @@ export class HudController {
         let dots = '';
         for (let i = 1; i <= snap.roomsPerFloor; i++) {
           const isBoss = i === snap.roomsPerFloor;
-          const cls =
-            i < snap.roomIndex
-              ? 'done'
-              : i === snap.roomIndex
-                ? snap.roomCleared
-                  ? 'done'
-                  : 'current'
-                : '';
+          const cls = i < snap.roomIndex ? 'done' : i === snap.roomIndex ? (snap.roomCleared ? 'done' : 'current') : '';
           dots += `<span class="floor-dot ${cls} ${isBoss ? 'boss' : ''}"></span>`;
         }
         this.elFloorDots.innerHTML = dots;
       }
 
-      // Boss HP & Poise/Stagger Break bar
       if (snap.boss) {
         this.elBossWrap.style.display = 'block';
+        if (this.lastBossPortraitKind !== snap.boss.kind) {
+          this.lastBossPortraitKind = snap.boss.kind;
+          this.elBossPortrait.src = BOSS_PORTRAIT_MAP[snap.boss.kind] ?? ACT1_ART;
+        }
         this.elBossName.textContent = `${snap.boss.name} — ${snap.boss.title}`;
         const phaseLabel =
           snap.boss.staggerTimer > 0
@@ -691,11 +751,22 @@ export class HudController {
         } else {
           this.elBossPoiseRow.style.display = 'none';
         }
+
+        if (snap.boss.abilityName) {
+          this.elBossAbility.style.display = 'flex';
+          this.elBossAbility.style.borderColor = snap.boss.abilityColor;
+          this.elBossAbility.style.color = snap.boss.abilityColor;
+          this.elBossAbility.classList.toggle('ultimate', snap.boss.abilityIsUltimate);
+          this.elBossAbility.textContent = snap.boss.abilityIsUltimate
+            ? `✦ ULTIMATE POWER · ${snap.boss.abilityName}`
+            : `⚡ BOSS SKILL · ${snap.boss.abilityName}`;
+        } else {
+          this.elBossAbility.style.display = 'none';
+        }
       } else {
         this.elBossWrap.style.display = 'none';
       }
 
-      // Fusion banner
       if (snap.fusionBanner) {
         this.elFusionBanner.style.display = 'block';
         this.elFusionBanner.style.borderColor = snap.fusionBanner.color;
@@ -706,7 +777,6 @@ export class HudController {
         this.elFusionBanner.style.display = 'none';
       }
 
-      // Lore Monolith Whisper Toast
       if (snap.loreToast && !snap.fusionBanner) {
         this.elLoreToast.style.display = 'block';
         this.elLoreTitle.textContent = snap.loreToast.title;
@@ -715,7 +785,6 @@ export class HudController {
         this.elLoreToast.style.display = 'none';
       }
 
-      // Room banner
       if (eng.roomTitleBanner && !snap.fusionBanner && !snap.loreToast) {
         this.elRoomBanner.style.display = 'block';
         this.elRoomBannerTitle.textContent = eng.roomTitleBanner.title;
@@ -724,7 +793,6 @@ export class HudController {
         this.elRoomBanner.style.display = 'none';
       }
 
-      // Top-right resources & RPG buttons
       this.elGold.textContent = `${p.gold}g`;
       this.elShards.textContent = `✦${eng.meta.shards}`;
       this.elScore.textContent = `${snap.score}`;
@@ -733,7 +801,6 @@ export class HudController {
       this.elArmoryBtn.classList.toggle('active', this.armoryOpen);
       this.elLoreBtn.classList.toggle('active', this.chroniclesOpen);
 
-      // Combo style rank
       if (snap.comboCount >= 2) {
         this.elComboBox.style.display = 'block';
         this.elComboRank.textContent = snap.comboRank;
@@ -744,7 +811,6 @@ export class HudController {
         this.elComboBox.style.display = 'none';
       }
 
-      // Unified Shrine / Portal Interact CTA
       if (snap.nearShrine && !snap.pendingModal && !snap.activeCutscene) {
         this.elInteractBtn.style.display = 'block';
         this.elInteractBtn.textContent = `[E] ${snap.nearShrine.label}`;
@@ -755,12 +821,25 @@ export class HudController {
         this.elInteractBtn.style.display = 'none';
       }
 
-      // Crimson Astral Flask slot
       this.elFlaskCount.textContent = `${p.flasks}/${p.maxFlasks}`;
       this.elFlaskBtn.classList.toggle('empty', p.flasks <= 0);
       this.elFlaskBtn.classList.toggle('low-hp-pulse', p.flasks > 0 && p.hp / p.maxHp <= 0.45);
 
-      // 6 Skill Slots + Locked Seal + Live Fusion Pulse
+      // Sync Active [G] Gear Art slot
+      const ga = snap.gearArt;
+      this.elGearArtMana.textContent = `${ga.manaCost}`;
+      this.elGearArtTitle.textContent = `${ga.name} [G]`;
+      this.elGearArtTitle.style.color = ga.color;
+      this.elGearArtDesc.textContent = ga.desc;
+      this.elGearArtBtn.classList.toggle('on-cd', ga.cooldown > 0);
+      this.elGearArtBtn.classList.toggle('no-mana', p.mana < ga.manaCost);
+      if (ga.cooldown > 0) {
+        this.elGearArtCd.style.display = 'flex';
+        this.elGearArtCd.textContent = ga.cooldown >= 1 ? `${ga.cooldown.toFixed(1)}` : `.${Math.ceil(ga.cooldown * 10)}`;
+      } else {
+        this.elGearArtCd.style.display = 'none';
+      }
+
       for (const sk of SKILLS) {
         const slot = this.skillSlots[sk.id];
         const unlocked = !!p.unlockedSkills[sk.id];
@@ -815,117 +894,29 @@ export class HudController {
     this.renderOverlay(false, snap);
 
     if (this.armoryOpen) {
-      this.renderArmoryPreview();
+      this.renderArmory3D(dt);
     }
   }
 
-  private renderArmoryPreview(): void {
-    const canvas = this.overlayLayer.querySelector('#armory-preview-canvas') as HTMLCanvasElement | null;
+  private renderArmory3D(dt: number): void {
+    const canvas = this.overlayLayer.querySelector('#armory-3d-canvas') as HTMLCanvasElement | null;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
     const p = this.engine.player;
-    const dye = this.engine.getActiveDye();
-    const t = this.previewTime;
-    const w = canvas.width;
-    const h = canvas.height;
-
-    ctx.save();
-    ctx.clearRect(0, 0, w, h);
-    ctx.imageSmoothingEnabled = true;
-
-    // Cosmic pedestal backdrop + rotating golden astrolabe behind Kaelen
-    const bg = ctx.createRadialGradient(w * 0.5, h * 0.48, 12, w * 0.5, h * 0.5, w * 0.52);
-    bg.addColorStop(0, 'rgba(56, 232, 255, 0.16)');
-    bg.addColorStop(0.55, 'rgba(20, 32, 54, 0.65)');
-    bg.addColorStop(1, 'rgba(6, 10, 18, 0.96)');
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, w, h);
-
-    // Subtle astrolabe halo ring
-    ctx.save();
-    ctx.translate(w * 0.5, h * 0.46);
-    ctx.rotate(t * 0.28);
-    ctx.strokeStyle = 'rgba(245, 185, 66, 0.28)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(0, 0, 146, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.setLineDash([8, 10]);
-    ctx.strokeStyle = 'rgba(56, 232, 255, 0.3)';
-    ctx.beginPath();
-    ctx.arc(0, 0, 118, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    for (let i = 0; i < 12; i++) {
-      const a = (i / 12) * Math.PI * 2;
-      ctx.beginPath();
-      ctx.moveTo(Math.cos(a) * 134, Math.sin(a) * 134);
-      ctx.lineTo(Math.cos(a) * 146, Math.sin(a) * 146);
-      ctx.strokeStyle = 'rgba(245, 185, 66, 0.45)';
-      ctx.stroke();
-    }
-    ctx.restore();
-
-    // Stone dais shadow
-    ctx.fillStyle = 'rgba(245, 185, 66, 0.12)';
-    ctx.beginPath();
-    ctx.ellipse(w * 0.5, h * 0.77, 105, 22, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Scale canvas so both hero geometry and twin stardust scarves look Full-HD crisp
-    const zoom = 2.6;
-    ctx.scale(zoom, zoom);
-    const lx = w / (2 * zoom) + 4;
-    const ly = h / (2 * zoom) + 12;
-
-    // Synthetic flowing astral scarves streaming in cosmic breeze
-    const scarf: ScarfNode[] = Array.from({ length: 10 }, (_, i) => ({
-      x: lx - 4 - i * 6.4,
-      y: ly - 6 + Math.sin(t * 4.4 - i * 0.55) * (1.8 + i * 0.55) + i * 0.65,
-    }));
-    const scarfB: ScarfNode[] = Array.from({ length: 8 }, (_, i) => ({
-      x: lx - 3 - i * 5.8,
-      y: ly - 2 + Math.cos(t * 3.8 - i * 0.62) * (1.5 + i * 0.48) + i * 1.0,
-    }));
-
-    drawHeroIllustrated(ctx, {
-      x: lx,
-      y: ly,
-      aimAngle: 0.14 + Math.sin(t * 1.4) * 0.12,
-      walkCycle: t * 2.2,
-      moving: false,
-      time: t,
-      equipped: p.equipped,
-      dye: p.dye,
-      weaponTier: p.weaponTier,
-      attackSwingTimer: this.previewSwingTimer,
-      attackSwingDir: 1,
-      parryTimer: 0,
-      parryRiposteTimer: 0,
-      hurtFlash: 0,
-      invulnTimer: 0,
-      dashTimer: 0,
-      solarBladesTimer: 0,
-      solarBladesAngle: t * 3,
-      solarBladeCount: 3,
-      scarf,
-      scarfB,
-      scale: 2.35,
-    });
-
-    // Ambient floating stardust motes tinted with active armor dye
-    for (let i = 0; i < 8; i++) {
-      const mx = 22 + ((i * 37 + t * 18) % (w / zoom - 44));
-      const my = 20 + ((i * 53 + Math.sin(t * 2 + i) * 14) % (h / zoom - 40));
-      ctx.fillStyle = i % 2 === 0 ? dye.scarfA : dye.scarfB;
-      ctx.globalAlpha = 0.4 + Math.sin(t * 4 + i) * 0.3;
-      ctx.beginPath();
-      ctx.arc(mx, my, 1.1, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
+    const vis = this.engine.getVisualLoadout();
+    const hasMasterwork = Object.values(p.equipped).some((id) => this.engine.hasMastery(id, 5));
+    this.armory3d.mountAndRender(
+      canvas,
+      {
+        equipped: vis.equipped,
+        hidden: vis.hidden,
+        dye: p.dye,
+        weaponTier: p.weaponTier,
+        hasResonance: this.engine.getActiveResonances().length > 0,
+        hasMasterwork,
+      },
+      this.previewTime,
+      dt
+    );
   }
 
   public renderOverlay(force = false, preSnap?: GameSnapshot): void {
@@ -938,6 +929,7 @@ export class HudController {
       snap.activeCutscene?.id ?? '',
       this.cutsceneSlideIdx,
       this.armoryOpen,
+      this.armoryMainTab,
       this.armorySlotTab,
       this.skillTreeOpen,
       this.skillTreeTab,
@@ -948,6 +940,9 @@ export class HudController {
       p.gold,
       p.dye,
       Object.values(p.equipped).join(','),
+      Object.values(p.cosmeticEquipped).join(','),
+      Object.values(p.hiddenSlots).join(','),
+      Object.values(this.engine.meta.gearMastery).join(','),
       p.ownedGear.length,
       p.skillPoints,
       Object.values(p.unlockedSkills).join(','),
@@ -1008,6 +1003,30 @@ export class HudController {
     const slide = cs.slides[idx];
     const isLast = idx >= cs.slides.length - 1;
     const showChoices = isLast && !this.cutsceneReplayOnly && !!cs.choices?.length;
+    const ambientFx = slide.ambientFx ?? 'stardust';
+
+    // Show the Boss's 4 Custom Signature Abilities, Skills & Powers right inside Boss Cutscenes!
+    const bossPowers = cs.bossKind ? BOSS_POWER_CATALOG[cs.bossKind] : null;
+    const powersHtml = bossPowers
+      ? `<div class="cutscene-powers-strip">
+          <div class="cs-powers-hdr">WARDEN CUSTOM ABILITIES, SKILLS &amp; ULTIMATE POWER</div>
+          <div class="cs-powers-grid">
+            ${bossPowers
+              .map(
+                (pw) => `
+                  <div class="cs-power-chip ${pw.isUltimate ? 'is-ult' : ''}" style="border-color:${pw.color}">
+                    <div class="cs-power-top">
+                      <span class="cs-power-tag" style="background:${pw.color};color:#07101c">${pw.tag}</span>
+                      <span class="cs-power-name" style="color:${pw.color}">${escapeHtml(pw.name)}</span>
+                    </div>
+                    <div class="cs-power-desc">${escapeHtml(pw.desc)}</div>
+                  </div>
+                `
+              )
+              .join('')}
+          </div>
+        </div>`
+      : '';
 
     const choicesHtml = showChoices
       ? `<div class="cutscene-choices">${cs.choices!
@@ -1026,7 +1045,10 @@ export class HudController {
       <div class="cutscene-screen">
         <div class="cutscene-bg-wrap">
           <img class="cutscene-art pan-${slide.panMode}" src="${slide.art}" alt="${escapeHtml(cs.title)}" />
+          <div class="cutscene-fx-layer fx-${ambientFx}"></div>
           <div class="cutscene-vignette"></div>
+          <div class="cutscene-letterbox top"></div>
+          <div class="cutscene-letterbox bottom"></div>
         </div>
         <div class="cutscene-topbar">
           <div>
@@ -1035,20 +1057,24 @@ export class HudController {
           </div>
           <button class="btn-secondary" id="btn-cs-skip">${this.cutsceneReplayOnly ? 'CLOSE [ESC]' : isLast ? 'SKIP [ESC]' : 'SKIP TO CHOICE [ESC]'}</button>
         </div>
-        <div class="cutscene-dialogue-panel">
-          <div class="cutscene-speaker-row">
-            <span class="cutscene-speaker" style="color:${slide.speakerColor}">${escapeHtml(slide.speaker)}</span>
-            <span class="cutscene-speaker-title">· ${escapeHtml(slide.speakerTitle)}</span>
-          </div>
-          <div class="cutscene-text">${escapeHtml(slide.text)}</div>
-          ${choicesHtml}
-          <div class="cutscene-footer">
-            <span class="meta-pill" style="font-size:10px;color:var(--text-dim)">SCENE ${idx + 1} / ${cs.slides.length}</span>
-            ${
-              showChoices
-                ? '<span style="font-family:var(--mono);font-size:10px;color:var(--gold)">CHOOSE YOUR PATH ABOVE TO BEGIN</span>'
-                : `<button class="btn-primary" id="btn-cs-next">${isLast ? (this.cutsceneReplayOnly ? 'RETURN TO CHRONICLES' : 'CONTINUE [SPACE]') : 'CONTINUE [SPACE]'}</button>`
-            }
+        <div class="cutscene-bottom-stack">
+          ${powersHtml}
+          <div class="cutscene-dialogue-panel animate-slide-up">
+            <div class="cutscene-speaker-row">
+              <span class="cutscene-speaker-pip" style="background:${slide.speakerColor};box-shadow:0 0 10px ${slide.speakerColor}"></span>
+              <span class="cutscene-speaker" style="color:${slide.speakerColor}">${escapeHtml(slide.speaker)}</span>
+              <span class="cutscene-speaker-title">· ${escapeHtml(slide.speakerTitle)}</span>
+            </div>
+            <div class="cutscene-text">${escapeHtml(slide.text)}</div>
+            ${choicesHtml}
+            <div class="cutscene-footer">
+              <span class="meta-pill" style="font-size:10px;color:var(--text-dim)">SCENE ${idx + 1} / ${cs.slides.length}</span>
+              ${
+                showChoices
+                  ? '<span style="font-family:var(--mono);font-size:10px;color:var(--gold)">CHOOSE YOUR PATH ABOVE TO BEGIN</span>'
+                  : `<button class="btn-primary" id="btn-cs-next">${isLast ? (this.cutsceneReplayOnly ? 'RETURN TO CHRONICLES' : 'CONTINUE [SPACE]') : 'CONTINUE [SPACE]'}</button>`
+              }
+            </div>
           </div>
         </div>
       </div>
@@ -1143,6 +1169,8 @@ export class HudController {
 
     this.overlayLayer.innerHTML = `
       <div class="overlay-screen title-screen" style="background-image:url('${PROLOGUE_ART}')">
+        <div class="title-clockwork-halo"></div>
+        <div class="cutscene-fx-layer fx-stardust"></div>
         <div class="title-scrim"></div>
         <div class="title-content">
           <div class="title-top-meta">
@@ -1150,19 +1178,20 @@ export class HudController {
             <div class="meta-pill" style="color:var(--cyan)">✦ ${meta.shards} ASTRAL SHARDS · ${meta.bossesSlain} WARDENS SLAIN</div>
           </div>
           <div class="title-hero">
-            <div class="title-kicker">DARK-FANTASY ACTION ROLEPLAYING CHRONICLE</div>
+            <div class="title-kicker">3D OPEN SKY-REALM ACTION RPG · CUSTOM BOSSES &amp; ANIMATED CUTSCENES</div>
             <h1 class="title-logo">CHRONOBLADE: ASTRAL RIFT</h1>
-            <div class="title-sub">Custom Armoury & Live Gear · Illustrated Lore Cutscenes · Awakened Arcane Arts · Boss Poise & Parries</div>
+            <div class="title-sub">3D Paragliding &amp; Flurry Rush · 360° Custom Armoury, Transmog &amp; Hide Armor · 12 Boss Powers · 48 Honing Masteries · 8 Resonances</div>
             <div class="diff-row">${diffPills}</div>
             <div class="diff-desc-line" style="color:${activeDiff.color}">${escapeHtml(activeDiff.desc)}</div>
             <div class="title-cta-row">
-              <button class="btn-primary" id="btn-start-run">BEGIN CHRONICLE</button>
-              <button class="btn-secondary" id="btn-open-blessings">ASTRAL SANCTUARY (✦${meta.shards})</button>
-              <button class="btn-secondary" id="btn-open-lore">CHRONICLES (LORE)</button>
+              <button class="btn-primary" id="btn-start-run">BEGIN 3D CHRONICLE</button>
+              <button class="btn-secondary btn-boss-trial" id="btn-boss-trial" title="Jump straight into the Verdant Colossus Awakening Cutscene & 3D Boss Battle!">⚔ VERDANT COLOSSUS DUEL</button>
+              <button class="btn-secondary" id="btn-open-blessings">SANCTUARY (✦${meta.shards})</button>
+              <button class="btn-secondary" id="btn-open-lore">CHRONICLES &amp; BOSSES</button>
             </div>
           </div>
           <div class="title-controls">
-            WASD Move · LMB/J Slash Combo · RMB/K Perfect Parry · SPACE Dash · H Crimson Flask · 1–6 Arcane Skills · I Custom Armoury · T Skill Tree · L Chronicles
+            WASD Move · SPACE Jump/Astral Glider · SHIFT Sprint/Flurry Dodge · Drag/Arrows 360° Cam · LMB Slash · RMB Parry · G Gear Art · X Lock-On · I 3D Armoury
           </div>
         </div>
       </div>
@@ -1171,6 +1200,13 @@ export class HudController {
     this.overlayLayer.querySelector('#btn-start-run')!.addEventListener('click', () => {
       sound.unlock();
       this.engine.startNewRun(false);
+      this.renderOverlay(true);
+    });
+    this.overlayLayer.querySelector('#btn-boss-trial')!.addEventListener('click', () => {
+      sound.unlock();
+      this.cutsceneReplayOnly = false;
+      this.cutsceneSlideIdx = 0;
+      this.engine.enterBossChallenge(0);
       this.renderOverlay(true);
     });
     this.overlayLayer.querySelector('#btn-open-blessings')!.addEventListener('click', () => {
@@ -1194,19 +1230,11 @@ export class HudController {
   }
 
   private renderArmoryModal(): void {
-    const p = this.engine.player;
-    const gs = this.engine.getGearStats();
+    const eng = this.engine;
+    const p = eng.player;
+    const gs = eng.getGearStats();
+    const activeRes = eng.getActiveResonances();
     const originDef = p.origin ? ORIGINS.find((o) => o.id === p.origin) : null;
-
-    const slotTabs = (['weapon', 'helm', 'armor', 'cloak'] as GearSlot[])
-      .map(
-        (slot) => `
-          <button class="tab-btn ${this.armorySlotTab === slot ? 'active' : ''}" data-armory-slot="${slot}">
-            ${SLOT_LABELS[slot]}
-          </button>
-        `
-      )
-      .join('');
 
     const dyeSwatches = ARMOR_DYES.map(
       (d) => `
@@ -1219,75 +1247,220 @@ export class HudController {
       `
     ).join('');
 
-    const items = GEAR_CATALOG.filter((item) => item.slot === this.armorySlotTab);
-    const gearCards = items
-      .map((item) => {
-        const owned = p.ownedGear.includes(item.id);
-        const equipped = p.equipped[item.slot] === item.id;
-        const canBuy = !owned && p.gold >= item.costGold;
-        const rarityCol = RARITY_COLOR[item.rarity];
+    const hideBtns = (['helm', 'armor', 'cloak', 'weapon'] as GearSlot[])
+      .map((slot) => {
+        const isHid = p.hiddenSlots[slot];
         return `
-          <div class="gear-card ${equipped ? 'equipped' : ''}">
-            <div>
-              <div class="evo-name-row">
-                <span style="color:${rarityCol};font-size:12px">${escapeHtml(item.name)}</span>
-                <span style="color:${rarityCol};font-size:9px;letter-spacing:0.08em">${item.rarity.toUpperCase()}</span>
-              </div>
-              <div class="evo-desc" style="margin-top:4px">${escapeHtml(item.desc)}</div>
-              <div class="gear-lore" style="margin-top:5px">"${escapeHtml(item.lore)}"</div>
-            </div>
-            ${
-              equipped
-                ? `<button class="evo-btn owned" disabled><div class="evo-name-row"><span style="color:#4ade80">✓ EQUIPPED</span><span>ACTIVE</span></div></button>`
-                : owned
-                  ? `<button class="evo-btn" data-equip-gear="${item.id}"><div class="evo-name-row"><span style="color:var(--cyan)">EQUIP GEAR</span><span>OWNED</span></div></button>`
-                  : `<button class="evo-btn" data-buy-gear="${item.id}" ${canBuy ? '' : 'disabled'}><div class="evo-name-row"><span style="color:${canBuy ? 'var(--gold)' : '#94a3b8'}">FORGE & EQUIP</span><span style="color:#facc15">${item.costGold}g</span></div></button>`
-            }
-          </div>
+          <button class="hide-toggle-btn ${isHid ? 'is-hidden' : ''}" data-hide-slot="${slot}" title="Hide ${HIDE_LABELS[slot]} visually while keeping 100% of stats & abilities">
+            ${isHid ? `👁‍🗨 ${HIDE_LABELS[slot]} HIDDEN` : `👁 SHOW ${HIDE_LABELS[slot]}`}
+          </button>
         `;
       })
       .join('');
 
-    const totalBladeDmg = Math.round(this.engine.getSwordDamage());
-    const skillPct = Math.round(this.engine.getSkillPower() * 100);
-    const drPct = Math.round(Math.min(0.45, gs.damageReduce) * 100);
-    const critPct = Math.round(this.engine.getCritChance() * 100);
-    const cdrPct = Math.round((this.engine.getCooldownScale() - 1) * 100);
-    const spdPct = Math.round(gs.moveSpeed * 100);
+    let rightBodyHtml = '';
+
+    if (this.armoryMainTab === 'gear') {
+      const slotPills = (['weapon', 'helm', 'armor', 'cloak'] as GearSlot[])
+        .map(
+          (slot) => `
+            <button class="slot-pill-btn ${this.armorySlotTab === slot ? 'active' : ''}" data-armory-slot="${slot}">
+              ${SLOT_LABELS[slot]}
+            </button>
+          `
+        )
+        .join('');
+
+      const items = GEAR_CATALOG.filter((item) => item.slot === this.armorySlotTab);
+      const gearCards = items
+        .map((item) => {
+          const owned = p.ownedGear.includes(item.id);
+          const equipped = p.equipped[item.slot] === item.id;
+          const isCosmetic = p.cosmeticEquipped[item.slot] === item.id;
+          const canBuy = !owned && p.gold >= item.costGold;
+          const rarityCol = RARITY_COLOR[item.rarity];
+          const xp = eng.getGearMasteryXp(item.id);
+          const rank = eng.getGearMasteryRank(item.id);
+          const maxed = rank >= MAX_MASTERY_RANK;
+          const nextThreshold = maxed ? MASTERY_XP_THRESHOLDS[MAX_MASTERY_RANK] : MASTERY_XP_THRESHOLDS[rank + 1];
+          const prevThreshold = MASTERY_XP_THRESHOLDS[rank];
+          const xpPct = maxed ? 100 : Math.min(100, Math.round(((xp - prevThreshold) / Math.max(1, nextThreshold - prevThreshold)) * 100));
+          const honeCost = getHoneGoldCost(rank);
+          const canHone = owned && !maxed && p.gold >= honeCost;
+
+          return `
+            <div class="gear-card ${equipped ? 'equipped' : ''} ${isCosmetic ? 'cosmetic-active' : ''}">
+              <div>
+                <div class="evo-name-row">
+                  <span style="color:${rarityCol};font-size:12px">${escapeHtml(item.name)}</span>
+                  <span style="color:${rarityCol};font-size:9px;letter-spacing:0.06em">${item.rarity.toUpperCase()} · R${rank}/${MAX_MASTERY_RANK}</span>
+                </div>
+                <div class="mastery-bar-track"><div class="mastery-bar-fill" style="width:${xpPct}%"></div></div>
+                <div class="evo-desc" style="margin-top:5px">${escapeHtml(item.desc)}</div>
+                <div class="gear-ability-box" style="margin-top:5px;border-color:${item.ability.color}44">
+                  <span style="color:${item.ability.color};font-weight:800;font-family:var(--mono);font-size:9px">${
+                    item.ability.kind === 'active' ? '⚔ ACTIVE [G] ' : '✦ PASSIVE '
+                  }${escapeHtml(item.ability.name.toUpperCase())}:</span>
+                  ${escapeHtml(item.ability.desc.replace(/^(Active \[G\]|Passive):\s*/i, ''))}
+                </div>
+                <div class="gear-lore" style="margin-top:4px">"${escapeHtml(item.lore)}"</div>
+              </div>
+              <div class="gear-btn-row">
+                ${
+                  equipped
+                    ? `<button class="gear-mini-btn owned" disabled>✓ EQUIPPED</button>`
+                    : owned
+                      ? `<button class="gear-mini-btn" data-equip-gear="${item.id}" style="color:var(--gold)">EQUIP STATS</button>`
+                      : `<button class="gear-mini-btn" data-buy-gear="${item.id}" ${canBuy ? '' : 'disabled'} style="color:${canBuy ? '#facc15' : '#94a3b8'}">FORGE (${item.costGold}g)</button>`
+                }
+                ${
+                  owned
+                    ? isCosmetic
+                      ? `<button class="gear-mini-btn cosmetic-on" data-clear-cosmetic="${item.slot}">✓ COSMETIC (CLR)</button>`
+                      : `<button class="gear-mini-btn" data-set-cosmetic="${item.id}" style="color:var(--cyan)">COSMETIC ONLY</button>`
+                    : ''
+                }
+                ${
+                  owned
+                    ? `<button class="gear-mini-btn" data-hone-gear="${item.id}" ${canHone ? '' : 'disabled'} style="color:${maxed ? '#4ade80' : '#fde047'}">${
+                        maxed ? '★ MASTERWORK' : `HONE R${rank + 1} (${honeCost}g)`
+                      }</button>`
+                    : ''
+                }
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+
+      rightBodyHtml = `
+        <div class="slot-filter-row">${slotPills}</div>
+        <div class="gear-list">${gearCards}</div>
+      `;
+    } else if (this.armoryMainTab === 'masteries') {
+      const equippedList = (['weapon', 'helm', 'armor', 'cloak'] as GearSlot[]).map((slot) => {
+        const item = GEAR_MAP[p.equipped[slot]];
+        const xp = eng.getGearMasteryXp(item.id);
+        const rank = eng.getGearMasteryRank(item.id);
+        const maxed = rank >= MAX_MASTERY_RANK;
+        const honeCost = getHoneGoldCost(rank);
+        const canHone = !maxed && p.gold >= honeCost;
+        const techRows = item.masteries
+          .map((m) => {
+            const unl = rank >= m.rank;
+            return `
+              <div class="tech-row ${unl ? 'unlocked' : ''}">
+                <div class="evo-name-row">
+                  <span style="color:${unl ? '#fde047' : '#94a3b8'}">RANK ${m.rank} · ${escapeHtml(m.name)}</span>
+                  <span style="color:${unl ? '#4ade80' : '#64748b'}">${unl ? '✓ HONED' : 'LOCKED'}</span>
+                </div>
+                <div class="evo-desc">${escapeHtml(m.desc)}</div>
+              </div>
+            `;
+          })
+          .join('');
+        return `
+          <div class="gear-card equipped">
+            <div class="evo-name-row">
+              <span style="color:${RARITY_COLOR[item.rarity]};font-size:12px">${slot.toUpperCase()}: ${escapeHtml(item.name)}</span>
+              <span style="color:var(--gold)">RANK ${rank}/${MAX_MASTERY_RANK} (${xp} XP)</span>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:5px;margin-top:4px">${techRows}</div>
+            <button class="gear-mini-btn" data-hone-gear="${item.id}" ${canHone ? '' : 'disabled'} style="margin-top:4px;color:${maxed ? '#4ade80' : '#fde047'}">
+              ${maxed ? '★ GRANDMASTER HONED (MAX)' : `HONE TECHNIQUE → RANK ${rank + 1} (${honeCost}g)`}
+            </button>
+          </div>
+        `;
+      });
+      rightBodyHtml = `<div class="gear-list">${equippedList.join('')}</div>`;
+    } else {
+      const activeIds = new Set(activeRes.map((r) => r.id));
+      const sortedRes = [...GEAR_RESONANCES].sort((a, b) => Number(activeIds.has(b.id)) - Number(activeIds.has(a.id)));
+      const resCards = sortedRes
+        .map((res) => {
+          const on = activeIds.has(res.id);
+          return `
+            <div class="resonance-card ${on ? 'active' : ''}" style="border-left-color:${res.color}">
+              <div class="evo-name-row">
+                <span style="color:${res.color}">${on ? '✦ ' : ''}${escapeHtml(res.name)}</span>
+                <span style="color:${on ? '#4ade80' : '#64748b'}">${on ? 'ACTIVE RESONANCE' : 'INACTIVE'}</span>
+              </div>
+              <div style="font-family:var(--mono);font-size:9px;color:var(--text-dim);margin-bottom:3px">${escapeHtml(res.pairLabel)}</div>
+              <div class="evo-desc">${escapeHtml(res.desc)}</div>
+            </div>
+          `;
+        })
+        .join('');
+
+      rightBodyHtml = `
+        <div style="font-family:var(--mono);font-size:10.5px;color:var(--gold);margin-bottom:7px;font-weight:800">CROSS-GEAR RESONANCES (${activeRes.length}/${GEAR_RESONANCES.length} ACTIVE — WORKS EVEN WITH COSMETIC OR HIDDEN ARMOR!)</div>
+        <div class="gear-list" style="margin-bottom:14px">${resCards}</div>
+        <div style="font-family:var(--mono);font-size:10.5px;color:var(--cyan);margin-bottom:7px;font-weight:800">COMPLETE COMBAT ATTRIBUTES (GEAR + HONING MASTERIES + RESONANCES)</div>
+        <div class="armory-stats-grid">
+          <div class="armory-stat-pill"><span>BLADE DMG</span><span style="color:#fb923c">${Math.round(eng.getSwordDamage())}</span></div>
+          <div class="armory-stat-pill"><span>SKILL PWR</span><span style="color:#38e8ff">${Math.round(eng.getSkillPower() * 100)}%</span></div>
+          <div class="armory-stat-pill"><span>ATK SPEED</span><span style="color:#fde047">${Math.round(eng.getAttackSpeedScale() * 100)}%</span></div>
+          <div class="armory-stat-pill"><span>CRIT RATE</span><span style="color:#fb7185">${Math.round(eng.getCritChance() * 100)}%</span></div>
+          <div class="armory-stat-pill"><span>CRIT DMG</span><span style="color:#f43f5e">${Math.round(eng.getCritDamageMult() * 100)}%</span></div>
+          <div class="armory-stat-pill"><span>MAX HP</span><span style="color:#4ade80">${p.maxHp}</span></div>
+          <div class="armory-stat-pill"><span>MAX MANA</span><span style="color:#38bdf8">${p.maxMana}</span></div>
+          <div class="armory-stat-pill"><span>ARMOR DR</span><span style="color:#facc15">${Math.round(Math.min(eng.hasResonance('astral_citadel') ? 0.58 : 0.45, gs.damageReduce) * 100)}%</span></div>
+          <div class="armory-stat-pill"><span>POISE BRK</span><span style="color:#fb923c">+${Math.round(gs.poiseMult * 100)}%</span></div>
+          <div class="armory-stat-pill"><span>PARRY WIN</span><span style="color:#fde047">+${Math.round(gs.parryWindow * 100)}%</span></div>
+          <div class="armory-stat-pill"><span>HASTE/CDR</span><span style="color:#2dd4bf">+${Math.round((eng.getCooldownScale() - 1) * 100)}%</span></div>
+          <div class="armory-stat-pill"><span>MANA REGEN</span><span style="color:#60f3ff">+${Math.round(gs.manaRegen * 100)}%</span></div>
+          <div class="armory-stat-pill"><span>MOVE SPD</span><span style="color:#a7f3d0">+${Math.round(gs.moveSpeed * 100)}%</span></div>
+          <div class="armory-stat-pill"><span>DASH CDR</span><span style="color:#67e8f9">+${Math.round(gs.dashCdr * 100)}%</span></div>
+          <div class="armory-stat-pill"><span>FLASK HEAL</span><span style="color:#fb7185">+${Math.round(gs.flaskPower * 100)}%</span></div>
+          <div class="armory-stat-pill"><span>GOLD GAIN</span><span style="color:#facc15">+${Math.round(gs.goldGain * 100)}%</span></div>
+          <div class="armory-stat-pill"><span>XP GAIN</span><span style="color:#38e8ff">+${Math.round(gs.xpGain * 100)}%</span></div>
+          <div class="armory-stat-pill"><span>ROOM SHLD</span><span style="color:#67e8f9">+${gs.roomShield}</span></div>
+          <div class="armory-stat-pill"><span>CRIT HEAL</span><span style="color:#4ade80">+${gs.lifestealOnCrit} HP</span></div>
+          <div class="armory-stat-pill"><span>THORNS</span><span style="color:#2dd4bf">${gs.thornsDmg}</span></div>
+          <div class="armory-stat-pill"><span>MANA/HIT</span><span style="color:#38bdf8">+${gs.manaOnHit}</span></div>
+          <div class="armory-stat-pill"><span>BLADE REACH</span><span style="color:#fde047">+${Math.round(gs.reachMult * 100)}%</span></div>
+        </div>
+      `;
+    }
+
+    const activeResPills =
+      activeRes.length > 0
+        ? activeRes.map((r) => `<span class="relic-pip" style="color:${r.color}">✦ ${escapeHtml(r.name)}</span>`).join('')
+        : '<span style="font-family:var(--mono);font-size:9px;color:var(--text-dim)">No Resonance active — see Resonances tab</span>';
 
     this.overlayLayer.innerHTML = `
       <div class="overlay-screen">
-        <div class="modal-card">
+        <div class="modal-card" style="width:min(990px,96%)">
           <div class="modal-header">
             <div>
-              <h2 class="modal-title">KAELEN’S CUSTOM ARMOURY & FORGE</h2>
-              <div class="modal-sub">Every weapon, helm, cuirass, cloak & scarf dye visibly updates Kaelen live in-game${originDef ? ` · ${escapeHtml(originDef.name)}` : ''}</div>
+              <h2 class="modal-title">3D CUSTOM ARMOURY · TRANSMOG, HONING & RESONANCES</h2>
+              <div class="modal-sub">Drag Kaelen 360° · Equip for stats, apply Cosmetic-Only looks, Hide any armor slot & Hone Masteries${originDef ? ` · ${escapeHtml(originDef.name)}` : ''}</div>
             </div>
             <div style="display:flex;align-items:center;gap:10px">
               <span class="meta-pill" style="color:#facc15;font-weight:800">${p.gold} GOLD</span>
               <button class="btn-secondary" id="btn-close-armory">RESUME [I]</button>
             </div>
           </div>
-          <div class="tab-row">${slotTabs}</div>
+          <div class="tab-row">
+            <button class="tab-btn ${this.armoryMainTab === 'gear' ? 'active' : ''}" data-armory-main="gear">EQUIPMENT & COSMETICS</button>
+            <button class="tab-btn ${this.armoryMainTab === 'masteries' ? 'active' : ''}" data-armory-main="masteries">MASTERIES & HONING (48)</button>
+            <button class="tab-btn ${this.armoryMainTab === 'resonances' ? 'active' : ''}" data-armory-main="resonances">RESONANCES (${activeRes.length}/8) & FULL STATS</button>
+          </div>
           <div class="modal-body">
             <div class="armory-layout">
               <div class="armory-preview-col">
-                <canvas id="armory-preview-canvas" width="440" height="440" title="Click to preview weapon strike animation"></canvas>
-                <div style="font-family:var(--mono);font-size:9px;color:var(--text-dim)">CLICK KAELEN TO TEST BLADE STRIKE</div>
-                <div style="font-family:var(--mono);font-size:9px;color:var(--gold);letter-spacing:0.08em;margin-top:2px">ASTRAL SCARF & TRIM DYE</div>
-                <div class="dye-row">${dyeSwatches}</div>
-                <div class="armory-stats-grid">
-                  <div class="armory-stat-pill"><span>BLADE DMG</span><span style="color:#fb923c">${totalBladeDmg}</span></div>
-                  <div class="armory-stat-pill"><span>SKILL PWR</span><span style="color:#38e8ff">${skillPct}%</span></div>
-                  <div class="armory-stat-pill"><span>MAX HP</span><span style="color:#4ade80">${p.maxHp}</span></div>
-                  <div class="armory-stat-pill"><span>ARMOR DR</span><span style="color:#facc15">${drPct}%</span></div>
-                  <div class="armory-stat-pill"><span>CRIT RATE</span><span style="color:#fb7185">${critPct}%</span></div>
-                  <div class="armory-stat-pill"><span>HASTE/CDR</span><span style="color:#2dd4bf">+${cdrPct}%</span></div>
-                  <div class="armory-stat-pill"><span>SWIFTNESS</span><span style="color:#a7f3d0">+${spdPct}%</span></div>
-                  <div class="armory-stat-pill"><span>WARD SHLD</span><span style="color:#67e8f9">+${gs.roomShield}</span></div>
+                <canvas id="armory-3d-canvas" width="496" height="496" title="Drag horizontally to spin 360°"></canvas>
+                <div style="display:flex;gap:6px;width:100%">
+                  <button class="gear-mini-btn" id="btn-armory-strike" style="color:var(--gold)">⚔ TEST STRIKE</button>
+                  <button class="gear-mini-btn" id="btn-armory-spin" style="color:var(--cyan)">↻ TURN 90°</button>
                 </div>
+                <div style="font-family:var(--mono);font-size:8.5px;color:var(--gold);letter-spacing:0.08em">VISUAL VISIBILITY (STATS STAY 100%)</div>
+                <div class="hide-slot-grid">${hideBtns}</div>
+                <div style="font-family:var(--mono);font-size:8.5px;color:var(--gold);letter-spacing:0.08em;margin-top:2px">ASTRAL SCARF & ENERGY DYE</div>
+                <div class="dye-row">${dyeSwatches}</div>
+                <div style="display:flex;flex-wrap:wrap;gap:4px;justify-content:center;margin-top:2px">${activeResPills}</div>
               </div>
-              <div class="gear-list">${gearCards}</div>
+              <div>${rightBodyHtml}</div>
             </div>
           </div>
         </div>
@@ -1295,18 +1468,56 @@ export class HudController {
     `;
 
     this.overlayLayer.querySelector('#btn-close-armory')!.addEventListener('click', () => this.toggleArmory());
-    const previewCanvas = this.overlayLayer.querySelector('#armory-preview-canvas');
-    if (previewCanvas) {
-      previewCanvas.addEventListener('click', () => {
-        sound.unlock();
-        sound.play('slash2');
-        this.previewSwingTimer = 0.24;
+
+    // 360° Interactive Drag-to-Orbit on the 3D Pedestal Canvas
+    const c3d = this.overlayLayer.querySelector('#armory-3d-canvas') as HTMLCanvasElement | null;
+    if (c3d) {
+      let dragging = false;
+      let lastX = 0;
+      c3d.addEventListener('pointerdown', (e) => {
+        dragging = true;
+        lastX = e.clientX;
+        c3d.setPointerCapture(e.pointerId);
       });
+      c3d.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        this.armory3d.orbitYaw += (e.clientX - lastX) * 0.015;
+        lastX = e.clientX;
+      });
+      const stopDrag = () => {
+        dragging = false;
+      };
+      c3d.addEventListener('pointerup', stopDrag);
+      c3d.addEventListener('pointercancel', stopDrag);
     }
+
+    this.overlayLayer.querySelector('#btn-armory-strike')!.addEventListener('click', () => {
+      sound.unlock();
+      sound.play('slash2');
+      this.armory3d.swingTimer = 0.24;
+    });
+    this.overlayLayer.querySelector('#btn-armory-spin')!.addEventListener('click', () => {
+      sound.play('click');
+      this.armory3d.orbitYaw += Math.PI * 0.5;
+    });
+
+    this.overlayLayer.querySelectorAll<HTMLElement>('[data-armory-main]').forEach((el) => {
+      el.addEventListener('click', () => {
+        this.armoryMainTab = el.dataset.armoryMain as 'gear' | 'masteries' | 'resonances';
+        sound.play('click');
+        this.renderOverlay(true);
+      });
+    });
     this.overlayLayer.querySelectorAll<HTMLElement>('[data-armory-slot]').forEach((el) => {
       el.addEventListener('click', () => {
         this.armorySlotTab = el.dataset.armorySlot as GearSlot;
         sound.play('click');
+        this.renderOverlay(true);
+      });
+    });
+    this.overlayLayer.querySelectorAll<HTMLElement>('[data-hide-slot]').forEach((el) => {
+      el.addEventListener('click', () => {
+        this.engine.toggleHideSlot(el.dataset.hideSlot as GearSlot);
         this.renderOverlay(true);
       });
     });
@@ -1319,25 +1530,60 @@ export class HudController {
     this.overlayLayer.querySelectorAll<HTMLElement>('[data-equip-gear]').forEach((el) => {
       el.addEventListener('click', () => {
         this.engine.equipGear(el.dataset.equipGear!);
-        this.previewSwingTimer = 0.2;
+        this.armory3d.swingTimer = 0.22;
         this.renderOverlay(true);
       });
     });
     this.overlayLayer.querySelectorAll<HTMLElement>('[data-buy-gear]').forEach((el) => {
       el.addEventListener('click', () => {
         this.engine.buyGear(el.dataset.buyGear!);
-        this.previewSwingTimer = 0.24;
+        this.armory3d.swingTimer = 0.24;
+        this.renderOverlay(true);
+      });
+    });
+    this.overlayLayer.querySelectorAll<HTMLElement>('[data-set-cosmetic]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const item = GEAR_MAP[el.dataset.setCosmetic!];
+        if (item) {
+          this.engine.setCosmeticGear(item.slot, item.id);
+          this.renderOverlay(true);
+        }
+      });
+    });
+    this.overlayLayer.querySelectorAll<HTMLElement>('[data-clear-cosmetic]').forEach((el) => {
+      el.addEventListener('click', () => {
+        this.engine.setCosmeticGear(el.dataset.clearCosmetic as GearSlot, null);
+        this.renderOverlay(true);
+      });
+    });
+    this.overlayLayer.querySelectorAll<HTMLElement>('[data-hone-gear]').forEach((el) => {
+      el.addEventListener('click', () => {
+        this.engine.honeGear(el.dataset.honeGear!);
+        this.armory3d.swingTimer = 0.24;
         this.renderOverlay(true);
       });
     });
 
-    this.renderArmoryPreview();
+    this.renderArmory3D(0);
   }
 
   private renderChroniclesModal(): void {
     const chapters = CHRONICLE_CHAPTERS.map((ch) => {
       const csId = CHAPTER_CUTSCENE_MAP[ch.id];
       const seen = this.engine.meta.cutscenesSeen.includes(csId);
+      const bossPowers = ch.bossKind ? BOSS_POWER_CATALOG[ch.bossKind as BossKindKey] : null;
+      const powerPills = bossPowers
+        ? `<div class="chronicle-power-row">${bossPowers
+            .map(
+              (pw) =>
+                `<span class="chronicle-power-pill" style="border-color:${pw.color};color:${pw.color}" title="${escapeHtml(pw.desc)}">${pw.isUltimate ? '✦ ' : '⚡ '}${escapeHtml(pw.name)}</span>`
+            )
+            .join('')}</div>`
+        : '';
+      const challengeBtn =
+        ch.actIndex !== undefined
+          ? `<button class="hud-btn btn-boss-challenge" data-challenge-boss="${ch.actIndex}">⚔ FIGHT BOSS</button>`
+          : '';
       return `
         <div class="chronicle-card">
           <img class="chronicle-img" src="${ch.art}" alt="${escapeHtml(ch.title)}" />
@@ -1348,9 +1594,13 @@ export class HudController {
             </div>
             <div style="font-family:var(--display);font-size:15px;font-weight:700;color:var(--gold-light)">${escapeHtml(ch.title)}</div>
             <div class="evo-desc" style="line-height:1.45">${escapeHtml(ch.body)}</div>
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
+            ${powerPills}
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap">
               <span style="font-family:var(--mono);font-size:9px;color:var(--text-dim)">${escapeHtml(ch.unlockHint)}</span>
-              <button class="hud-btn armory-btn" data-replay-cs="${csId}">REPLAY CUTSCENE</button>
+              <div style="display:flex;gap:6px;align-items:center">
+                ${challengeBtn}
+                <button class="hud-btn armory-btn" data-replay-cs="${csId}">REPLAY CUTSCENE</button>
+              </div>
             </div>
           </div>
         </div>
@@ -1362,8 +1612,8 @@ export class HudController {
         <div class="modal-card">
           <div class="modal-header">
             <div>
-              <h2 class="modal-title">CHRONICLES OF THE ASTRAL RIFT</h2>
-              <div class="modal-sub">Backstory of Veyra, Kaelen’s Oath, the Three Great Wardens & Replayable Story Cutscenes</div>
+              <h2 class="modal-title">CHRONICLES &amp; WARDEN BOSS ARCHIVE</h2>
+              <div class="modal-sub">Veyra’s Backstory, Animated Cutscenes &amp; Instant 3D Boss Trials with Custom Powers</div>
             </div>
             <button class="btn-secondary" id="btn-close-lore">CLOSE [L]</button>
           </div>
@@ -1382,6 +1632,17 @@ export class HudController {
         this.cutsceneReplayOnly = true;
         this.cutsceneSlideIdx = 0;
         this.engine.playCutscene(csId);
+        this.renderOverlay(true);
+      });
+    });
+    this.overlayLayer.querySelectorAll<HTMLElement>('[data-challenge-boss]').forEach((el) => {
+      el.addEventListener('click', () => {
+        sound.unlock();
+        const actIdx = Number(el.dataset.challengeBoss) as 0 | 1 | 2;
+        this.chroniclesOpen = false;
+        this.cutsceneReplayOnly = false;
+        this.cutsceneSlideIdx = 0;
+        this.engine.enterBossChallenge(actIdx);
         this.renderOverlay(true);
       });
     });
@@ -1611,7 +1872,7 @@ export class HudController {
           <div class="modal-body" style="display:flex;flex-direction:column;gap:9px">
             <button class="btn-primary" id="btn-pause-resume">RESUME BATTLE [ESC]</button>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-              <button class="btn-secondary" id="btn-pause-armory">CUSTOM ARMOURY [I]</button>
+              <button class="btn-secondary" id="btn-pause-armory">3D ARMOURY & TRANSMOG [I]</button>
               <button class="btn-secondary" id="btn-pause-skills">SKILL MASTERY [T]</button>
             </div>
             <button class="btn-secondary" id="btn-pause-lore">CHRONICLES & CUTSCENES [L]</button>
