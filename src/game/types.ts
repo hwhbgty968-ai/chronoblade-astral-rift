@@ -210,6 +210,9 @@ export interface Player {
   hazardTick: number;
   hurtFlash: number;
   walkCycle: number;
+  runBlend: number;
+  landSquash: number;
+  turnBank: number;
   phoenixUsed: boolean;
   scarf: ScarfNode[];
   scarfB: ScarfNode[];
@@ -269,6 +272,10 @@ export interface Enemy {
   castAnimTimer?: number;
   castAnimKind?: 'slam' | 'barrage' | 'geysers' | 'ultimate' | 'blink';
   bossAttackIndex?: number;
+  homeX?: number;
+  homeY?: number;
+  aggroRadius?: number;
+  engaged?: boolean;
   hurtFlash: number;
   animTimer: number;
   status: StatusEffects;
@@ -299,7 +306,7 @@ export interface FloorDecal {
 
 export interface ShrineProp {
   id: string;
-  kind: 'lore' | 'blood_altar' | 'grimoire' | 'merchant_stall';
+  kind: 'lore' | 'blood_altar' | 'grimoire' | 'merchant_stall' | 'fountain' | 'anvil';
   x: number;
   y: number;
   r: number;
@@ -503,6 +510,10 @@ export interface InputState {
 
 export interface GameSnapshot {
   mode: 'title' | 'playing' | 'gameover' | 'victory';
+  openWorld: boolean;
+  regionName: string;
+  regionSubtitle: string;
+  wardensSlainWorld: number;
   paused: boolean;
   difficulty: DifficultyId;
   floor: number;

@@ -578,4 +578,50 @@ describe('CHRONOBLADE: ASTRAL RIFT — Dark-Fantasy RPG Engine, Armoury, Cutscen
     expect(boss.activeAbilityIsUltimate).toBe(true);
     expect(eng.getSnapshot().boss?.abilityIsUltimate).toBe(true);
   });
+
+  it('supports Free-Roam Zelda Open World (2400x2400), 4 Regions, Fast Travel, Proximity World Boss Awakening & Running Physics', () => {
+    const eng = new GameEngine();
+    eng.startOpenWorld(true);
+    expect(eng.openWorld).toBe(true);
+    expect(eng.worldW).toBe(2400);
+    expect(eng.worldH).toBe(2400);
+    expect(eng.currentRegionId).toBe('sanctum');
+
+    // All 3 colossal World Bosses exist simultaneously across their sanctuaries
+    expect(eng.enemies.some((e) => e.kind === 'boss_verdant')).toBe(true);
+    expect(eng.enemies.some((e) => e.kind === 'boss_pyroclast')).toBe(true);
+    expect(eng.enemies.some((e) => e.kind === 'boss_aeternus')).toBe(true);
+
+    // Proper Running Kinematics: holding W + Shift builds runBlend & advances walkCycle & moves freely North!
+    const startY = eng.player.y;
+    eng.input.up = true;
+    eng.input.sprint = true;
+    for (let i = 0; i < 20; i++) eng.update(0.05);
+    expect(eng.player.y).toBeLessThan(startY - 60);
+    expect(eng.player.runBlend).toBeGreaterThan(0.75);
+    expect(eng.player.walkCycle).toBeGreaterThan(5);
+    eng.input.up = false;
+    eng.input.sprint = false;
+
+    // Fast Travel to Obsidian Ember Forge -> region & biome shift dynamically!
+    expect(eng.fastTravel('forge')).toBe(true);
+    expect(eng.currentRegionId).toBe('forge');
+    expect(eng.biome.id).toBe(1);
+    expect(eng.getSnapshot().regionName).toBe('OBSIDIAN EMBER FORGE');
+
+    // Fast Travel to Sanctuary Grove safe haven & verify Merchant + Healing Fountain + Grimoire exist nearby
+    expect(eng.fastTravel('grove')).toBe(true);
+    expect(eng.currentRegionId).toBe('grove');
+    expect(eng.shrines.some((s) => s.kind === 'merchant_stall')).toBe(true);
+    expect(eng.shrines.some((s) => s.kind === 'fountain')).toBe(true);
+
+    // Approaching Verdant Colossus in Open World awakens its Cutscene & engages the boss!
+    expect(eng.fastTravel('sanctum')).toBe(true);
+    const verdant = eng.enemies.find((e) => e.kind === 'boss_verdant')!;
+    eng.player.x = verdant.x;
+    eng.player.y = verdant.y + 180;
+    eng.update(0.05);
+    expect(verdant.engaged).toBe(true);
+    expect(eng.activeCutscene?.id).toBe('act1_boss');
+  });
 });

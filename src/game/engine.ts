@@ -17,6 +17,17 @@ import {
 } from './armory';
 import { CUTSCENES, type CutsceneChoice, type CutsceneScript } from './story';
 import {
+  OPEN_REGION_MAP,
+  OPEN_SPAWN_X,
+  OPEN_SPAWN_Y,
+  OPEN_WORLD_CAMPS,
+  OPEN_WORLD_H,
+  OPEN_WORLD_REGIONS,
+  OPEN_WORLD_W,
+  getRegionAt,
+  type OpenRegionId,
+} from './openWorld';
+import {
   BIOMES,
   CANVAS_H,
   CANVAS_W,
@@ -102,6 +113,11 @@ function pointToSegmentDist(px: number, py: number, x1: number, y1: number, x2: 
 
 export class GameEngine {
   public mode: 'title' | 'playing' | 'gameover' | 'victory' = 'title';
+  public openWorld = false;
+  public worldW = WORLD_W;
+  public worldH = WORLD_H;
+  public currentRegionId: OpenRegionId = 'sanctum';
+  public bossesDefeatedInWorld: Record<string, boolean> = {};
   public paused = false;
   public meta: MetaSave = loadMeta();
   public difficulty: DifficultyId = this.meta.difficulty;
@@ -175,6 +191,8 @@ export class GameEngine {
   private nextId = 1;
   private bloodTrialActive = false;
   private loreIndex = 0;
+  private openBossIntroPlayed = new Set<string>();
+  private lastStepHalfCycle = 0;
   private onUiChange?: () => void;
 
   constructor(onUiChange?: () => void) {
@@ -184,6 +202,10 @@ export class GameEngine {
   }
 
   public get biome(): BiomeDef {
+    if (this.openWorld) {
+      const reg = OPEN_REGION_MAP[this.currentRegionId] ?? OPEN_WORLD_REGIONS[0];
+      return BIOMES[reg.biomeIndex];
+    }
     return BIOMES[(this.floor - 1) % BIOMES.length];
   }
 
@@ -207,8 +229,8 @@ export class GameEngine {
     const maxHp = 100 + b.vitality * 15;
     const maxMana = 80 + b.flow * 12;
     const maxFlasks = 2 + b.flask;
-    const px = WORLD_W * 0.5;
-    const py = WORLD_H - 94;
+    const px = this.openWorld ? OPEN_SPAWN_X : WORLD_W * 0.5;
+    const py = this.openWorld ? OPEN_SPAWN_Y : WORLD_H - 94;
 
     const unlockedSkills: Record<SkillId, boolean> = {
       chrono: true,
@@ -285,6 +307,9 @@ export class GameEngine {
       hazardTick: 0,
       hurtFlash: 0,
       walkCycle: 0,
+      runBlend: 0,
+      landSquash: 0,
+      turnBank: 0,
       phoenixUsed: false,
       scarf: Array.from({ length: 10 }, (_, i) => ({ x: px, y: py + i * 3 })),
       scarfB: Array.from({ length: 8 }, (_, i) => ({ x: px + 2, y: py + i * 3 })),
@@ -312,6 +337,9 @@ export class GameEngine {
   }
 
   public startNewRun(skipPrologue = false): void {
+    this.openWorld = false;
+    this.worldW = WORLD_W;
+    this.worldH = WORLD_H;
     this.mode = 'playing';
     this.paused = false;
     this.floor = 1;
@@ -343,10 +371,260 @@ export class GameEngine {
   }
 
   /**
+   * Launch seamless Free-Roam Zelda Open World (2400x2400 across 4 interconnected regions,
+   * patrolling enemy camps, shrines, bazaar, healing spring, and all 3 Colossal World Bosses!).
+   */
+  public startOpenWorld(skipPrologue = false): void {
+    this.openWorld = true;
+    this.worldW = OPEN_WORLD_W;
+    this.worldH = OPEN_WORLD_H;
+    this.currentRegionId = 'sanctum';
+    this.bossesDefeatedInWorld = {};
+    this.openBossIntroPlayed.clear();
+    this.mode = 'playing';
+    this.paused = false;
+    this.floor = 1;
+    this.roomIndex = 1;
+    this.score = 0;
+    this.kills = 0;
+    this.fusionsCount = 0;
+    this.parriesCount = 0;
+    this.shardsEarnedThisRun = 0;
+    this.elapsedSec = 0;
+    this.comboCount = 0;
+    this.comboTimer = 0;
+    this.pendingModal = null;
+    this.activeCutscene = null;
+    this.fusionBanner = null;
+    this.loreToast = null;
+    this.lastSkillCast = null;
+    this.bloodTrialActive = false;
+    this.meta.runsPlayed += 1;
+    saveMeta(this.meta);
+    this.initPlayer();
+    this.buildOpenWorld();
+    if (!skipPrologue) {
+      this.playCutscene('prologue');
+    }
+    sound.setBossMode(false);
+    sound.play('portal');
+    this.emitUi();
+  }
+
+  public buildOpenWorld(): void {
+    this.openWorld = true;
+    this.worldW = OPEN_WORLD_W;
+    this.worldH = OPEN_WORLD_H;
+    this.roomKind = 'combat';
+    this.roomCleared = false;
+    this.wave = 1;
+    this.totalWaves = 1;
+    this.enemies = [];
+    this.pendingSpawns = [];
+    this.projectiles = [];
+    this.zones = [];
+    this.clones = [];
+    this.slashes = [];
+    this.bolts = [];
+    this.rings = [];
+    this.afterimages = [];
+    this.pickups = [];
+    this.portals = [];
+    this.props = [];
+    this.decals = [];
+    this.shrines = [];
+    this.walls = [];
+    this.torches = [];
+
+    const edge = 36;
+    this.walls.push(
+      { x: 0, y: 0, w: OPEN_WORLD_W, h: edge, kind: 'wall' },
+      { x: 0, y: OPEN_WORLD_H - edge, w: OPEN_WORLD_W, h: edge, kind: 'wall' },
+      { x: 0, y: 0, w: edge, h: OPEN_WORLD_H, kind: 'wall' },
+      { x: OPEN_WORLD_W - edge, y: 0, w: edge, h: OPEN_WORLD_H, kind: 'wall' }
+    );
+
+    // Sculpted Romanesque Corner Monolith Pillars framing the Sunken Emerald Sanctum courtyard (wide open sightline!)
+    const sanctumPillars: [number, number][] = [
+      [960, 1450],
+      [1408, 1450],
+      [960, 1140],
+      [1408, 1140],
+      [960, 880],
+      [1408, 880],
+      // Northern Sky-Bridge Pillars
+      [1050, 620],
+      [1318, 620],
+      [1050, 310],
+      [1318, 310],
+      // Eastern Ember Forge Pillars
+      [1740, 1040],
+      [1740, 1340],
+      [2120, 1040],
+      [2120, 1340],
+      // Western Sanctuary Grove Pillars
+      [390, 1100],
+      [690, 1100],
+      [390, 1380],
+      [690, 1380],
+    ];
+    for (const [px, py] of sanctumPillars) {
+      this.walls.push({ x: px, y: py, w: 34, h: 34, kind: 'pillar' });
+      this.torches.push({ x: px + 17, y: py + 17, phase: (px + py) * 0.03 });
+    }
+
+    // Volcanic magma hazards flanking the Obsidian Ember Forge causeway (avoidable by running or paragliding!)
+    this.walls.push(
+      { x: 1620, y: 1090, w: 96, h: 28, kind: 'hazard' },
+      { x: 1620, y: 1310, w: 96, h: 28, kind: 'hazard' },
+      { x: 1900, y: 1380, w: 120, h: 30, kind: 'hazard' }
+    );
+
+    // Interactive Open-World Shrines across all 4 Regions!
+    this.shrines.push(
+      // Western Sanctuary Grove: Safe Haven (Merchant Bazaar + Crimson Healing Fountain + Grimoire + Lore)
+      { id: 'ow_merchant', kind: 'merchant_stall', x: 520, y: 1185, r: 16, used: false, label: 'RIFT BAZAAR', color: '#f5b942' },
+      { id: 'ow_fountain', kind: 'fountain', x: 520, y: 1320, r: 16, used: false, label: 'HEALING SPRING', color: '#34d399' },
+      { id: 'ow_grimoire_grove', kind: 'grimoire', x: 625, y: 1255, r: 15, used: false, label: 'ASTRAL GRIMOIRE', color: '#38e8ff' },
+      // Central Sunken Sanctum Approach: Lore Monolith & Skill Grimoire
+      { id: 'ow_lore_sanctum', kind: 'lore', x: 1090, y: 1495, r: 15, used: false, label: 'SANCTUM MONOLITH', color: '#38e8ff' },
+      { id: 'ow_grimoire_sanctum', kind: 'grimoire', x: 1310, y: 1495, r: 15, used: false, label: 'ASTRAL GRIMOIRE', color: '#38e8ff' },
+      // Eastern Ember Forge: Anvil & Grimoire
+      { id: 'ow_anvil_forge', kind: 'anvil', x: 1715, y: 1150, r: 15, used: false, label: 'EMBER ANVIL', color: '#fb923c' },
+      { id: 'ow_grimoire_forge', kind: 'grimoire', x: 1715, y: 1295, r: 15, used: false, label: 'ASTRAL GRIMOIRE', color: '#38e8ff' },
+      // Northern Astral Citadel: Blood Altar & Lore Monolith
+      { id: 'ow_altar_citadel', kind: 'blood_altar', x: 1105, y: 695, r: 15, used: false, label: 'CURSED ALTAR', color: '#f43f5e' },
+      { id: 'ow_lore_citadel', kind: 'lore', x: 1295, y: 695, r: 15, used: false, label: 'CITADEL MONOLITH', color: '#f5b942' }
+    );
+
+    // Spawn Destructible Crates, Mana Urns & Explosive Kegs around the ruins
+    const propSpots: [number, number, DestructibleProp['kind']][] = [
+      [1055, 1380, 'urn'],
+      [1345, 1380, 'crate'],
+      [1065, 1210, 'barrel'],
+      [1335, 1210, 'urn'],
+      [650, 1170, 'crate'],
+      [1790, 1180, 'barrel'],
+      [1825, 1265, 'urn'],
+      [1135, 595, 'urn'],
+      [1265, 595, 'crate'],
+    ];
+    for (const [px, py, pKind] of propSpots) {
+      this.props.push({ id: this.nextId++, kind: pKind, x: px, y: py, r: 8, hp: 20, maxHp: 20, hurtFlash: 0 });
+    }
+
+    // Spawn All 3 Colossal World Bosses in their Respective Open-World Sanctuaries!
+    for (const reg of OPEN_WORLD_REGIONS) {
+      if (reg.bossKind && reg.bossX !== undefined && reg.bossY !== undefined) {
+        const prevFloor = this.floor;
+        this.floor = reg.biomeIndex + 1;
+        const boss = this.spawnEnemy(reg.bossKind, reg.bossX, reg.bossY, false);
+        boss.homeX = reg.bossX;
+        boss.homeY = reg.bossY;
+        boss.aggroRadius = 290;
+        boss.engaged = false;
+        // Face South toward approaching Kaelen!
+        boss.aimAngle = Math.PI * 0.5;
+        this.floor = prevFloor;
+      }
+    }
+
+    // Spawn Roaming Patrol Camps across the Open World
+    for (const camp of OPEN_WORLD_CAMPS) {
+      for (const spec of camp.enemies) {
+        const mob = this.spawnEnemy(spec.kind, camp.x + spec.dx, camp.y + spec.dy, Boolean(spec.isElite));
+        mob.homeX = camp.x + spec.dx;
+        mob.homeY = camp.y + spec.dy;
+        mob.aggroRadius = 185;
+        mob.engaged = false;
+      }
+    }
+
+    // Position Kaelen on the Southern Sunken Sanctum Promenade facing straight North toward the Verdant Colossus!
+    this.player.x = OPEN_SPAWN_X;
+    this.player.y = OPEN_SPAWN_Y;
+    this.player.z = 0;
+    this.player.vx = 0;
+    this.player.vy = 0;
+    this.player.facingX = 0;
+    this.player.facingY = -1;
+    this.player.aimAngle = -Math.PI * 0.5;
+    this.input.camYaw = 0;
+    for (let i = 0; i < this.player.scarf.length; i++) {
+      this.player.scarf[i] = { x: this.player.x, y: this.player.y + i * 2.5 };
+    }
+    for (let i = 0; i < this.player.scarfB.length; i++) {
+      this.player.scarfB[i] = { x: this.player.x + 2, y: this.player.y + i * 2.5 };
+    }
+
+    const gStats = this.getGearStats();
+    if (gStats.roomShield > 0) {
+      this.player.shield = Math.min(this.player.maxHp * 0.65, Math.max(this.player.shield, gStats.roomShield));
+    }
+
+    const startReg = OPEN_REGION_MAP.sanctum;
+    this.currentRegionId = 'sanctum';
+    this.roomTitleBanner = {
+      title: startReg.name,
+      subtitle: 'FREE-ROAM OPEN WORLD · PRESS [M] FOR WORLD MAP',
+      timer: 4.0,
+    };
+  }
+
+  public fastTravel(regionId: OpenRegionId): boolean {
+    if (!this.openWorld) return false;
+    const reg = OPEN_REGION_MAP[regionId];
+    if (!reg) return false;
+    this.player.x = reg.waypointX;
+    this.player.y = reg.waypointY;
+    this.player.z = 12;
+    this.player.vz = 0;
+    this.player.vx = 0;
+    this.player.vy = 0;
+    this.player.gliding = false;
+    this.player.facingX = 0;
+    this.player.facingY = -1;
+    this.player.aimAngle = -Math.PI * 0.5;
+    this.currentRegionId = regionId;
+    this.floor = reg.biomeIndex + 1;
+    this.spawnRing(reg.waypointX, reg.waypointY, 80, reg.color, 0.45, 3.5);
+    this.burstParticles(reg.waypointX, reg.waypointY, 26, reg.color, 130);
+    this.roomTitleBanner = { title: reg.name, subtitle: reg.subtitle, timer: 3.4 };
+    sound.play('portal');
+    this.emitUi();
+    return true;
+  }
+
+  /**
    * Jump directly into any Act Warden's Story Cutscene + Live 3D Boss Encounter
    * (Verdant Colossus = 0, Pyroclast = 1, Aeternus = 2), equipping Kaelen cleanly if starting from Title!
    */
   public enterBossChallenge(actIndex: 0 | 1 | 2): void {
+    if (this.openWorld) {
+      // In Open World mode, warp straight to that Boss's Sanctuary!
+      const targetReg: OpenRegionId = actIndex === 0 ? 'sanctum' : actIndex === 1 ? 'forge' : 'citadel';
+      const reg = OPEN_REGION_MAP[targetReg];
+      this.fastTravel(targetReg);
+      // Respawn the boss if previously defeated so players can always re-challenge!
+      if (reg.bossKind && !this.enemies.some((e) => e.kind === reg.bossKind)) {
+        const b = this.spawnEnemy(reg.bossKind, reg.bossX ?? reg.cx, reg.bossY ?? reg.cy, false);
+        b.homeX = b.x;
+        b.homeY = b.y;
+        b.aggroRadius = 290;
+        b.engaged = true;
+      }
+      this.player.hp = this.player.maxHp;
+      this.player.mana = this.player.maxMana;
+      this.player.stamina = this.player.maxStamina;
+      this.player.flasks = this.player.maxFlasks;
+      const csId = actIndex === 0 ? 'act1_boss' : actIndex === 1 ? 'act2_boss' : 'act3_boss';
+      this.openBossIntroPlayed.add(reg.bossKind ?? '');
+      this.playCutscene(csId);
+      sound.setBossMode(true);
+      this.emitUi();
+      return;
+    }
+
     if (this.mode !== 'playing') {
       this.startNewRun(true);
     }
@@ -1467,8 +1745,8 @@ export class GameEngine {
     } else if (art.id === 'art_anvil_slam') {
       // Solar Anvil Slam: earth-shattering molten cleave + huge Poise Break (+ Magma Fissure at R3)!
       const rad = this.hasResonance('emberlord_juggernaut') ? 96 : 70;
-      const sx = clamp(p.x + Math.cos(angle) * 28, 24, WORLD_W - 24);
-      const sy = clamp(p.y + Math.sin(angle) * 28, 36, WORLD_H - 24);
+      const sx = clamp(p.x + Math.cos(angle) * 28, 24, this.worldW - 24);
+      const sy = clamp(p.y + Math.sin(angle) * 28, 36, this.worldH - 24);
       this.spawnRing(sx, sy, rad, '#fb923c', 0.36, 4);
       this.addDecal(sx, sy, rad * 0.6, 'crack', 0.52);
       this.burstParticles(sx, sy, 28, '#fb923c', 175);
@@ -1844,8 +2122,8 @@ export class GameEngine {
     p.mana -= def.manaCost;
     p.cooldowns[skillId] = def.cooldown / this.getCooldownScale();
     const power = this.getSkillPower();
-    const targetX = clamp(this.camX + this.input.mouseX, 24, WORLD_W - 24);
-    const targetY = clamp(this.camY + this.input.mouseY, 40, WORLD_H - 24);
+    const targetX = clamp(this.camX + this.input.mouseX, 24, this.worldW - 24);
+    const targetY = clamp(this.camY + this.input.mouseY, 40, this.worldH - 24);
     let castX = targetX;
     let castY = targetY;
 
@@ -1901,8 +2179,8 @@ export class GameEngine {
         }
         if (chained.length === 0) {
           const a = Math.atan2(targetY - p.y, targetX - p.x);
-          const nx = clamp(p.x + Math.cos(a) * 105, 24, WORLD_W - 24);
-          const ny = clamp(p.y + Math.sin(a) * 105, 40, WORLD_H - 24);
+          const nx = clamp(p.x + Math.cos(a) * 105, 24, this.worldW - 24);
+          const ny = clamp(p.y + Math.sin(a) * 105, 40, this.worldH - 24);
           if (!this.collidesWall(nx, ny, p.r, false)) {
             this.bolts.push({ points: this.jaggedPath(p.x, p.y, nx, ny, 6), color: '#60f3ff', life: 0.25, maxLife: 0.25, width: 2 });
             p.x = nx;
@@ -1913,8 +2191,8 @@ export class GameEngine {
         } else {
           const last = chained[chained.length - 1];
           // Land BEHIND the target — great for flanking Aegis Templars!
-          const landX = clamp(last.x + (last.x > p.x ? 18 : -18), 24, WORLD_W - 24);
-          const landY = clamp(last.y, 40, WORLD_H - 24);
+          const landX = clamp(last.x + (last.x > p.x ? 18 : -18), 24, this.worldW - 24);
+          const landY = clamp(last.y, 40, this.worldH - 24);
           if (!this.collidesWall(landX, landY, p.r, false)) {
             p.x = landX;
             p.y = landY;
@@ -1961,8 +2239,8 @@ export class GameEngine {
         });
         this.addDecal(castX, castY, 34, 'void', 0.34);
         if (this.hasEvo('vortex_twin')) {
-          const tx = clamp(castX + 46, 42, WORLD_W - 42);
-          const ty = clamp(castY - 22, 54, WORLD_H - 42);
+          const tx = clamp(castX + 46, 42, this.worldW - 42);
+          const ty = clamp(castY - 22, 54, this.worldH - 42);
           this.zones.push({
             id: this.nextId++,
             kind: 'vortex',
@@ -1987,8 +2265,8 @@ export class GameEngine {
         if (this.hasEvo('solar_meteor')) {
           for (let i = 0; i < 3; i++) {
             const a = (i / 3) * Math.PI * 2 + Math.random() * 0.6;
-            const mx = clamp(castX + Math.cos(a) * 46, 32, WORLD_W - 32);
-            const my = clamp(castY + Math.sin(a) * 46, 48, WORLD_H - 32);
+            const mx = clamp(castX + Math.cos(a) * 46, 32, this.worldW - 32);
+            const my = clamp(castY + Math.sin(a) * 46, 48, this.worldH - 32);
             this.triggerSolarImpact(mx, my, 36, 22 * power, power);
           }
         }
@@ -2024,8 +2302,8 @@ export class GameEngine {
             this.zones.push({
               id: this.nextId++,
               kind: 'glacial_spire',
-              x: clamp(castX + Math.cos(a) * 46, 30, WORLD_W - 30),
-              y: clamp(castY + Math.sin(a) * 46, 46, WORLD_H - 30),
+              x: clamp(castX + Math.cos(a) * 46, 30, this.worldW - 30),
+              y: clamp(castY + Math.sin(a) * 46, 46, this.worldH - 30),
               r: 16,
               life: 6.2,
               maxLife: 6.2,
@@ -2046,8 +2324,8 @@ export class GameEngine {
         const count = this.hasEvo('clone_twin') ? 2 : 1;
         for (let i = 0; i < count; i++) {
           const a = p.aimAngle + (i === 0 ? 0.6 : -0.6);
-          const cx = clamp(p.x + Math.cos(a) * 26, 26, WORLD_W - 26);
-          const cy = clamp(p.y + Math.sin(a) * 26, 44, WORLD_H - 26);
+          const cx = clamp(p.x + Math.cos(a) * 26, 26, this.worldW - 26);
+          const cy = clamp(p.y + Math.sin(a) * 26, 44, this.worldH - 26);
           this.clones.push({
             id: this.nextId++,
             x: cx,
@@ -2357,8 +2635,8 @@ export class GameEngine {
 
     const lookX = (this.input.mouseX - CANVAS_W / 2) * 0.14;
     const lookY = (this.input.mouseY - CANVAS_H / 2) * 0.14;
-    const targetCamX = clamp(this.player.x + lookX - CANVAS_W / 2, 0, WORLD_W - CANVAS_W);
-    const targetCamY = clamp(this.player.y + lookY - CANVAS_H / 2, 0, WORLD_H - CANVAS_H);
+    const targetCamX = clamp(this.player.x + lookX - CANVAS_W / 2, 0, Math.max(0, this.worldW - CANVAS_W));
+    const targetCamY = clamp(this.player.y + lookY - CANVAS_H / 2, 0, Math.max(0, this.worldH - CANVAS_H));
     this.camX += (targetCamX - this.camX) * Math.min(1, dt * 8.5);
     this.camY += (targetCamY - this.camY) * Math.min(1, dt * 8.5);
 
@@ -2376,7 +2654,7 @@ export class GameEngine {
       });
     }
 
-    if (!this.roomCleared && this.enemies.length === 0 && this.pendingSpawns.length === 0) {
+    if (!this.openWorld && !this.roomCleared && this.enemies.length === 0 && this.pendingSpawns.length === 0) {
       if (this.wave < this.totalWaves) {
         this.wave += 1;
         this.spawnWave(this.wave, false);
@@ -2423,6 +2701,7 @@ export class GameEngine {
     p.parryCooldown = Math.max(0, p.parryCooldown - dt);
     p.parryRiposteTimer = Math.max(0, p.parryRiposteTimer - dt);
     p.hurtFlash = Math.max(0, p.hurtFlash - dt * 4);
+    p.landSquash = Math.max(0, p.landSquash - dt * 4.5);
     p.hazardTick = Math.max(0, p.hazardTick - dt);
     if (p.comboResetTimer > 0) {
       p.comboResetTimer -= dt;
@@ -2443,6 +2722,7 @@ export class GameEngine {
     p.mana = Math.min(p.maxMana, p.mana + manaRegen * dt);
 
     // 3D Vertical Jump & Zelda Astral Paraglider Physics
+    const wasAirborne = p.z > 2;
     if (p.z > 0 || p.vz > 0) {
       if (p.gliding && p.stamina > 0) {
         p.stamina = Math.max(0, p.stamina - 16 * dt);
@@ -2457,6 +2737,10 @@ export class GameEngine {
         p.z = 0;
         p.vz = 0;
         p.gliding = false;
+        if (wasAirborne) {
+          p.landSquash = 1.0;
+          this.burstParticles(p.x, p.y, 7, '#7dd3fc', 48);
+        }
       }
     }
 
@@ -2488,8 +2772,8 @@ export class GameEngine {
       const speedMult =
         (inHazard ? 0.68 : 1.0) *
         (1 + g.moveSpeed + dashSpdBuff) *
-        (wantsSprint ? 1.32 : 1.0) *
-        (p.gliding ? 1.18 : 1.0);
+        (wantsSprint ? 1.34 : 1.0) *
+        (p.gliding ? 1.2 : 1.0);
 
       if (mag > 0.05) {
         const cy = Math.cos(this.input.camYaw);
@@ -2498,20 +2782,58 @@ export class GameEngine {
         const ny = rawY / Math.max(1, mag);
         const mx = nx * cy - ny * sy;
         const my = nx * sy + ny * cy;
-        const speed = 132 * haste * speedMult;
-        p.vx += (mx * speed - p.vx) * Math.min(1, dt * 15);
-        p.vy += (my * speed - p.vy) * Math.min(1, dt * 15);
+        const speed = 136 * haste * speedMult;
+        p.vx += (mx * speed - p.vx) * Math.min(1, dt * 14);
+        p.vy += (my * speed - p.vy) * Math.min(1, dt * 14);
         p.facingX = mx;
         p.facingY = my;
         if (!lockedEnemy) {
-          p.aimAngle = Math.atan2(my, mx);
+          const desiredAngle = Math.atan2(my, mx);
+          const turnDelta = angleDiff(p.aimAngle, desiredAngle);
+          p.aimAngle += turnDelta * Math.min(1, dt * 14);
+          p.turnBank += (clamp(turnDelta * 0.5, -0.35, 0.35) - p.turnBank) * Math.min(1, dt * 10);
         }
-        p.walkCycle += dt * (wantsSprint ? 14 : 10) * haste;
+        p.walkCycle += dt * (wantsSprint ? 15.5 : 11.2) * haste;
+        // Emit subtle water-splash / stone-dust puff on every foot-plant while running on ground!
+        if (p.z <= 1) {
+          const halfCycle = Math.floor(p.walkCycle / Math.PI);
+          if (halfCycle !== this.lastStepHalfCycle) {
+            this.lastStepHalfCycle = halfCycle;
+            this.particles.push({
+              x: p.x + (Math.random() - 0.5) * 6,
+              y: p.y + (Math.random() - 0.5) * 6,
+              vx: -mx * 16 + (Math.random() - 0.5) * 14,
+              vy: -my * 16 + (Math.random() - 0.5) * 14,
+              size: wantsSprint ? 2.2 : 1.6,
+              color: this.biome.id === 1 ? '#fb923c' : '#7dd3fc',
+              life: 0.28,
+              maxLife: 0.28,
+              glow: true,
+            });
+          }
+        }
       } else {
         p.vx *= Math.pow(0.001, dt);
         p.vy *= Math.pow(0.001, dt);
+        p.turnBank *= Math.pow(0.01, dt);
       }
+
+      const curSpeed = Math.hypot(p.vx, p.vy);
+      const targetBlend = p.z > 2 ? 0 : clamp(curSpeed / 135, 0, 1);
+      p.runBlend += (targetBlend - p.runBlend) * Math.min(1, dt * 12);
+
       this.moveCircle(p, p.vx * dt, p.vy * dt, false);
+
+      // Dynamic Zelda Open-World Region Discovery & Biome Transition!
+      if (this.openWorld) {
+        const reg = getRegionAt(p.x, p.y);
+        if (reg.id !== this.currentRegionId) {
+          this.currentRegionId = reg.id;
+          this.floor = reg.biomeIndex + 1;
+          this.roomTitleBanner = { title: reg.name, subtitle: reg.subtitle, timer: 3.4 };
+          this.emitUi();
+        }
+      }
 
       if (inHazard && p.hazardTick <= 0 && p.invulnTimer <= 0) {
         p.hazardTick = 0.55;
@@ -2836,6 +3158,45 @@ export class GameEngine {
       const aToTarget = Math.atan2(ty - e.y, tx - e.x);
       e.facingLeft = Math.cos(aToTarget) < 0;
 
+      // Open World Zelda Exploration: patrolling enemies & colossal bosses guard their sanctuaries until Kaelen enters range or attacks!
+      if (this.openWorld) {
+        const aggroR = e.aggroRadius ?? (e.isBoss ? 290 : 185);
+        const hx = e.homeX ?? e.x;
+        const hy = e.homeY ?? e.y;
+        const dHome = dist(e.x, e.y, hx, hy);
+
+        if (!e.engaged && (dToTarget <= aggroR || e.hp < e.maxHp)) {
+          e.engaged = true;
+          if (e.isBoss) {
+            sound.setBossMode(true);
+            if (!this.openBossIntroPlayed.has(e.kind)) {
+              this.openBossIntroPlayed.add(e.kind);
+              const csId =
+                e.kind === 'boss_verdant' ? 'act1_boss' : e.kind === 'boss_pyroclast' ? 'act2_boss' : 'act3_boss';
+              this.playCutscene(csId);
+              return;
+            }
+          }
+        } else if (e.engaged && dToTarget > aggroR * 1.9 && dHome > 40) {
+          e.engaged = false;
+          e.telegraphTimer = 0;
+          e.activeAbilityName = undefined;
+          if (e.isBoss) sound.setBossMode(false);
+        }
+
+        if (!e.engaged) {
+          if (dHome > 16) {
+            const backA = Math.atan2(hy - e.y, hx - e.x);
+            e.aimAngle = backA;
+            this.moveCircle(e, Math.cos(backA) * e.speed * 0.45 * edt, Math.sin(backA) * e.speed * 0.45 * edt, false);
+          } else {
+            // Stand majestically facing approaching Kaelen!
+            e.aimAngle = e.isBoss ? Math.PI * 0.5 : aToTarget;
+          }
+          continue;
+        }
+      }
+
       if (e.isBoss) {
         this.updateBossAi(e, edt, tx, ty, dToTarget, aToTarget);
       } else {
@@ -2888,8 +3249,8 @@ export class GameEngine {
           e.aiTimer = 1.05;
           this.startTelegraph(e, 'circle', e.x + Math.cos(a) * 14, e.y + Math.sin(a) * 14, 26, 0.3);
         } else if (e.aiTimer <= 0 && d > 88) {
-          const nx = clamp(tx - Math.cos(a) * 32, 28, WORLD_W - 28);
-          const ny = clamp(ty - Math.sin(a) * 32, 44, WORLD_H - 28);
+          const nx = clamp(tx - Math.cos(a) * 32, 28, this.worldW - 28);
+          const ny = clamp(ty - Math.sin(a) * 32, 44, this.worldH - 28);
           if (!this.collidesWall(nx, ny, e.r, false)) {
             this.burstParticles(e.x, e.y, 8, '#f43f5e', 70);
             e.x = nx;
@@ -3074,7 +3435,7 @@ export class GameEngine {
       e.aiTimer = Math.min(e.aiTimer, 0.35);
       // Summon 2 minions via Rift Spawn Runes on Phase 2/3!
       for (let m = 0; m < 2; m++) {
-        const pos = this.findSafeSpot(72, WORLD_W - 72, 72, WORLD_H - 120, 75);
+        const pos = this.findSafeSpot(72, this.worldW - 72, 72, this.worldH - 120, 75);
         const mKind: EnemyKind = e.kind === 'boss_pyroclast' ? 'pyro' : e.kind === 'boss_aeternus' ? 'stalker' : 'wisp';
         this.pendingSpawns.push({ id: this.nextId++, kind: mKind, x: pos.x, y: pos.y, isElite: false, timer: 1.1, maxTimer: 1.1 });
       }
@@ -3131,8 +3492,8 @@ export class GameEngine {
           for (let k = 0; k < gCount; k++) {
             const ang = (k / gCount) * Math.PI * 2 + this.time * 0.6;
             const spread = k === 0 ? 0 : 48 + Math.random() * 34;
-            const rx = clamp(tx + Math.cos(ang) * spread, 44, WORLD_W - 44);
-            const ry = clamp(ty + Math.sin(ang) * spread, 56, WORLD_H - 44);
+            const rx = clamp(tx + Math.cos(ang) * spread, 44, this.worldW - 44);
+            const ry = clamp(ty + Math.sin(ang) * spread, 56, this.worldH - 44);
             this.zones.push({
               id: this.nextId++,
               kind: 'pyro_telegraph',
@@ -3152,8 +3513,8 @@ export class GameEngine {
           this.announceBossAbility(e, 'SIX-RING SEAL PRISON', '#fde047', 'ultimate', 1.45, true);
           for (let k = 0; k < 6; k++) {
             const ang = (k / 6) * Math.PI * 2 + this.time * 0.4;
-            const rx = clamp(tx + Math.cos(ang) * 66, 44, WORLD_W - 44);
-            const ry = clamp(ty + Math.sin(ang) * 66, 56, WORLD_H - 44);
+            const rx = clamp(tx + Math.cos(ang) * 66, 44, this.worldW - 44);
+            const ry = clamp(ty + Math.sin(ang) * 66, 56, this.worldH - 44);
             this.zones.push({
               id: this.nextId++,
               kind: 'pyro_telegraph',
@@ -3177,8 +3538,8 @@ export class GameEngine {
           this.announceBossAbility(e, 'SEVEN-CROWN METEOR RAIN', '#fb923c', 'slam', 0.92);
           this.startTelegraph(e, 'circle', tx, ty, 70, 0.56);
           for (let k = 0; k < (e.phase >= 2 ? 4 : 2); k++) {
-            const rx = clamp(tx + (Math.random() - 0.5) * 120, 44, WORLD_W - 44);
-            const ry = clamp(ty + (Math.random() - 0.5) * 100, 56, WORLD_H - 44);
+            const rx = clamp(tx + (Math.random() - 0.5) * 120, 44, this.worldW - 44);
+            const ry = clamp(ty + (Math.random() - 0.5) * 100, 56, this.worldH - 44);
             this.zones.push({ id: this.nextId++, kind: 'pyro_telegraph', x: rx, y: ry, r: 30, life: 0.85, maxLife: 0.85, tickTimer: 0, damage: e.damage, fused: false });
           }
           e.aiTimer = 1.58;
@@ -3196,9 +3557,9 @@ export class GameEngine {
           // POWER: MOLTEN CRUCIBLE CROSS — intersects fiery fault-lines across the Forge!
           this.announceBossAbility(e, 'MOLTEN CRUCIBLE CROSS', '#f97316', 'geysers', 0.95);
           for (let s = -2; s <= 2; s++) {
-            this.zones.push({ id: this.nextId++, kind: 'pyro_telegraph', x: clamp(e.x + s * 42, 40, WORLD_W - 40), y: e.y, r: 28, life: 0.78, maxLife: 0.78, tickTimer: 0, damage: e.damage, fused: false });
+            this.zones.push({ id: this.nextId++, kind: 'pyro_telegraph', x: clamp(e.x + s * 42, 40, this.worldW - 40), y: e.y, r: 28, life: 0.78, maxLife: 0.78, tickTimer: 0, damage: e.damage, fused: false });
             if (s !== 0) {
-              this.zones.push({ id: this.nextId++, kind: 'pyro_telegraph', x: e.x, y: clamp(e.y + s * 42, 54, WORLD_H - 40), r: 28, life: 0.78, maxLife: 0.78, tickTimer: 0, damage: e.damage, fused: false });
+              this.zones.push({ id: this.nextId++, kind: 'pyro_telegraph', x: e.x, y: clamp(e.y + s * 42, 54, this.worldH - 40), r: 28, life: 0.78, maxLife: 0.78, tickTimer: 0, damage: e.damage, fused: false });
             }
           }
           e.aiTimer = 1.8;
@@ -3207,8 +3568,8 @@ export class GameEngine {
           this.announceBossAbility(e, 'CALDERA CATACLYSM', '#f43f5e', 'ultimate', 1.45, true);
           for (let s = -2; s <= 2; s++) {
             if (s === 0) continue;
-            this.zones.push({ id: this.nextId++, kind: 'pyro_telegraph', x: clamp(e.x + s * 36, 42, WORLD_W - 42), y: clamp(e.y + s * 36, 54, WORLD_H - 42), r: 30, life: 0.86, maxLife: 0.86, tickTimer: 0, damage: e.damage * 1.15, fused: false });
-            this.zones.push({ id: this.nextId++, kind: 'pyro_telegraph', x: clamp(e.x + s * 36, 42, WORLD_W - 42), y: clamp(e.y - s * 36, 54, WORLD_H - 42), r: 30, life: 0.86, maxLife: 0.86, tickTimer: 0, damage: e.damage * 1.15, fused: false });
+            this.zones.push({ id: this.nextId++, kind: 'pyro_telegraph', x: clamp(e.x + s * 36, 42, this.worldW - 42), y: clamp(e.y + s * 36, 54, this.worldH - 42), r: 30, life: 0.86, maxLife: 0.86, tickTimer: 0, damage: e.damage * 1.15, fused: false });
+            this.zones.push({ id: this.nextId++, kind: 'pyro_telegraph', x: clamp(e.x + s * 36, 42, this.worldW - 42), y: clamp(e.y - s * 36, 54, this.worldH - 42), r: 30, life: 0.86, maxLife: 0.86, tickTimer: 0, damage: e.damage * 1.15, fused: false });
           }
           for (let k = 0; k < 12; k++) {
             this.fireEnemyBullet(e.x, e.y, (k / 12) * Math.PI * 2, 160, e.damage * 0.9, '#f43f5e', 'solar');
@@ -3219,8 +3580,8 @@ export class GameEngine {
         if (roll === 0) {
           // SKILL: SEVENTH HOUR BLINK-SEVER — golden lightning teleport + twin-blade shockwave!
           this.announceBossAbility(e, 'SEVENTH HOUR BLINK-SEVER', '#f5b942', 'blink', 0.9);
-          const nx = clamp(tx + Math.cos(a + Math.PI * 0.5) * 34, 44, WORLD_W - 44);
-          const ny = clamp(ty + Math.sin(a + Math.PI * 0.5) * 34, 58, WORLD_H - 44);
+          const nx = clamp(tx + Math.cos(a + Math.PI * 0.5) * 34, 44, this.worldW - 44);
+          const ny = clamp(ty + Math.sin(a + Math.PI * 0.5) * 34, 58, this.worldH - 44);
           this.bolts.push({ points: this.jaggedPath(e.x, e.y, nx, ny, 7), color: '#f5b942', life: 0.42, maxLife: 0.42, width: 3.4 });
           e.x = nx;
           e.y = ny;
@@ -3245,8 +3606,8 @@ export class GameEngine {
             this.zones.push({
               id: this.nextId++,
               kind: 'pyro_telegraph',
-              x: clamp(tx + Math.cos(ang) * 44, 40, WORLD_W - 40),
-              y: clamp(ty + Math.sin(ang) * 44, 56, WORLD_H - 40),
+              x: clamp(tx + Math.cos(ang) * 44, 40, this.worldW - 40),
+              y: clamp(ty + Math.sin(ang) * 44, 56, this.worldH - 40),
               r: 30,
               life: 0.8,
               maxLife: 0.8,
@@ -3261,8 +3622,8 @@ export class GameEngine {
           this.announceBossAbility(e, 'FROZEN SECOND · WORLD STOP', '#fde047', 'ultimate', 1.55, true);
           for (let k = 0; k < 6; k++) {
             const ang = (k / 6) * Math.PI * 2 + 0.3;
-            const rx = clamp(tx + Math.cos(ang) * 56, 44, WORLD_W - 44);
-            const ry = clamp(ty + Math.sin(ang) * 56, 56, WORLD_H - 44);
+            const rx = clamp(tx + Math.cos(ang) * 56, 44, this.worldW - 44);
+            const ry = clamp(ty + Math.sin(ang) * 56, 56, this.worldH - 44);
             this.bolts.push({ points: this.jaggedPath(e.x, e.y, rx, ry, 5), color: '#fde047', life: 0.45, maxLife: 0.45, width: 2.5 });
             this.zones.push({
               id: this.nextId++,
@@ -3626,10 +3987,10 @@ export class GameEngine {
 
       if (this.getLockedSkills().length > 0) {
         this.shrines.push({
-          id: `boss_grimoire_${this.floor}`,
+          id: `boss_grimoire_${this.floor}_${this.nextId++}`,
           kind: 'grimoire',
-          x: WORLD_W * 0.5 + 54,
-          y: WORLD_H * 0.5,
+          x: this.openWorld ? e.x + 28 : WORLD_W * 0.5 + 54,
+          y: this.openWorld ? e.y : WORLD_H * 0.5,
           r: 14,
           used: false,
           label: 'ASTRAL GRIMOIRE',
@@ -3642,8 +4003,14 @@ export class GameEngine {
       sound.setBossMode(false);
       sound.play('fusion');
 
-      // Defeating Aeternus on Floor 3 triggers the Epilogue Story Cutscene!
-      if (e.kind === 'boss_aeternus' && this.floor === 3) {
+      if (this.openWorld) {
+        this.bossesDefeatedInWorld[e.kind] = true;
+        const slainCount = Object.values(this.bossesDefeatedInWorld).filter(Boolean).length;
+        if (slainCount >= 3) {
+          this.playCutscene('act3_victory');
+        }
+      } else if (e.kind === 'boss_aeternus' && this.floor === 3) {
+        // Defeating Aeternus on Floor 3 triggers the Epilogue Story Cutscene!
         this.playCutscene('act3_victory');
       }
     } else if (Math.random() < 0.16) {
@@ -3893,7 +4260,7 @@ export class GameEngine {
       this.shrines.push({
         id: `blood_${this.floor}_${this.roomIndex}`,
         kind: 'blood_altar',
-        x: WORLD_W - 78,
+        x: this.worldW - 78,
         y: WORLD_H * 0.54,
         r: 14,
         used: false,
@@ -3979,7 +4346,9 @@ export class GameEngine {
 
   public getNearShrine(): ShrineProp | null {
     for (const sh of this.shrines) {
-      if (!sh.used && dist(this.player.x, this.player.y, sh.x, sh.y) <= sh.r + 24) return sh;
+      if ((!sh.used || sh.kind === 'merchant_stall' || sh.kind === 'fountain') && dist(this.player.x, this.player.y, sh.x, sh.y) <= sh.r + 24) {
+        return sh;
+      }
     }
     return null;
   }
@@ -4011,6 +4380,28 @@ export class GameEngine {
     }
     if (sh.kind === 'merchant_stall') {
       this.openMerchantModal();
+      return true;
+    }
+    if (sh.kind === 'fountain') {
+      this.player.hp = this.player.maxHp;
+      this.player.mana = this.player.maxMana;
+      this.player.stamina = this.player.maxStamina;
+      this.player.flasks = this.player.maxFlasks;
+      this.burstParticles(sh.x, sh.y, 18, '#34d399', 80);
+      this.rings.push({ x: sh.x, y: sh.y, r: 8, maxR: 54, color: '#34d399', life: 0.42, maxLife: 0.42, lineWidth: 2.5 });
+      this.addFloatingText(sh.x, sh.y - 18, 'HEALING SPRING · FULL RESTORE', '#34d399', 1.1);
+      sound.play('flask');
+      this.emitUi();
+      return true;
+    }
+    if (sh.kind === 'anvil') {
+      sh.used = true;
+      this.player.weaponTier += 1;
+      this.burstParticles(sh.x, sh.y, 22, '#fb923c', 95);
+      this.rings.push({ x: sh.x, y: sh.y, r: 8, maxR: 58, color: '#fb923c', life: 0.42, maxLife: 0.42, lineWidth: 2.6 });
+      this.addFloatingText(sh.x, sh.y - 18, `EMBER ANVIL · BLADE TIER +${this.player.weaponTier}`, '#fb923c', 1.15);
+      sound.play('levelup');
+      this.emitUi();
       return true;
     }
     return false;
@@ -4492,11 +4883,39 @@ export class GameEngine {
   }
 
   public getSnapshot(): GameSnapshot {
-    const bossEnt = this.enemies.find((e) => e.isBoss);
+    let bossEnt: Enemy | undefined;
+    if (this.openWorld) {
+      let bestD = 440;
+      for (const e of this.enemies) {
+        if (!e.isBoss) continue;
+        const d = dist(this.player.x, this.player.y, e.x, e.y);
+        if ((e.engaged || d <= 360) && d < bestD) {
+          bestD = d;
+          bossEnt = e;
+        }
+      }
+    } else {
+      bossEnt = this.enemies.find((e) => e.isBoss);
+    }
+
+    const bossBiome =
+      bossEnt?.kind === 'boss_pyroclast'
+        ? BIOMES[1]
+        : bossEnt?.kind === 'boss_aeternus'
+          ? BIOMES[2]
+          : bossEnt?.kind === 'boss_verdant'
+            ? BIOMES[0]
+            : this.biome;
+
+    const reg = OPEN_REGION_MAP[this.currentRegionId] ?? OPEN_WORLD_REGIONS[0];
     const wpn = GEAR_MAP[this.player.equipped.weapon] ?? GEAR_MAP.wpn_rift_katana;
     const art = wpn.ability;
     return {
       mode: this.mode,
+      openWorld: this.openWorld,
+      regionName: this.openWorld ? reg.name : this.biome.name,
+      regionSubtitle: this.openWorld ? reg.subtitle : this.biome.subtitle,
+      wardensSlainWorld: Object.values(this.bossesDefeatedInWorld).filter(Boolean).length,
       paused: this.paused,
       difficulty: this.difficulty,
       floor: this.floor,
@@ -4532,8 +4951,8 @@ export class GameEngine {
       boss: bossEnt
         ? {
             kind: bossEnt.kind,
-            name: this.biome.bossName,
-            title: this.biome.bossTitle,
+            name: bossBiome.bossName,
+            title: bossBiome.bossTitle,
             hp: Math.max(0, Math.round(bossEnt.hp)),
             maxHp: bossEnt.maxHp,
             poise: Math.max(0, Math.round(bossEnt.poise)),

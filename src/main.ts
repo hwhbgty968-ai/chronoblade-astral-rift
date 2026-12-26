@@ -140,14 +140,18 @@ function boot(): void {
 
     if (engine.mode === 'title' && !hud.titleBlessingsOpen && !hud.chroniclesOpen && key === 'enter') {
       sound.unlock();
-      engine.startNewRun();
+      engine.startOpenWorld(false);
       hud.renderOverlay(true);
       return;
     }
 
-    // RPG Modals: I = 3D Custom Armoury & Transmog, T/Tab = Skill Mastery, L = Chronicles, Esc/P = Pause
+    // RPG Modals: I = 3D Custom Armoury, M = Open World Map, T/Tab = Skill Mastery, L = Chronicles, Esc/P = Pause
     if (key === 'i') {
       hud.toggleArmory();
+      return;
+    }
+    if (key === 'm') {
+      hud.toggleWorldMap();
       return;
     }
     if (key === 't' || code === 'Tab') {

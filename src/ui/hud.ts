@@ -27,6 +27,7 @@ import {
 import { getFlaskIconUri, getSkillIconUri } from '../game/characterArt';
 import type { GameEngine } from '../game/engine';
 import { ArmoryViewer3D } from '../game/renderer3d';
+import { OPEN_WORLD_H, OPEN_WORLD_REGIONS, OPEN_WORLD_W, type OpenRegionId } from '../game/openWorld';
 import { BOSS_POWER_CATALOG, CHRONICLE_CHAPTERS, type BossKindKey, type CutsceneScript } from '../game/story';
 import type { DifficultyId, EnemyKind, GameSnapshot, MetaBlessingDef, PassiveId, SkillId } from '../game/types';
 
@@ -75,6 +76,7 @@ export class HudController {
   public skillTreeOpen = false;
   public armoryOpen = false;
   public chroniclesOpen = false;
+  public mapOpen = false;
   public titleBlessingsOpen = false;
   public skillTreeTab: 'evolutions' | 'passives' | 'codex' = 'evolutions';
   public armoryMainTab: 'gear' | 'masteries' | 'resonances' = 'gear';
@@ -124,6 +126,7 @@ export class HudController {
   private elShards!: HTMLElement;
   private elScore!: HTMLElement;
   private elArmoryBtn!: HTMLButtonElement;
+  private elMapBtn!: HTMLButtonElement;
   private elSkillsBtn!: HTMLButtonElement;
   private elLoreBtn!: HTMLButtonElement;
   private elSfxBtn!: HTMLButtonElement;
@@ -257,6 +260,7 @@ export class HudController {
         </div>
         <div class="hud-rpg-row">
           <button class="hud-btn armory-btn" id="btn-armory" title="3D Custom Armoury, Transmog, Honing & Resonances [I]">ARMOURY [I]</button>
+          <button class="hud-btn" id="btn-map" title="Open World Map & Fast Travel [M]">MAP [M]</button>
           <button class="hud-btn" id="btn-skills" title="Skill Evolutions & Masteries [T]">SKILLS [T]</button>
           <button class="hud-btn" id="btn-lore" title="Lore Chronicles, Cutscenes & Boss Trials [L]">LORE [L]</button>
         </div>
@@ -288,7 +292,7 @@ export class HudController {
             </div>
           </button>
         </div>
-        <div class="controls-micro">WASD Move · SPACE Jump/Glide · SHIFT Sprint/Flurry Dodge · LMB Slash · RMB Parry · G Gear Art · X Lock-On · 1–6 Skills · [I] 3D Armoury</div>
+        <div class="controls-micro">WASD Run · SPACE Jump/Glide · SHIFT Sprint/Flurry · Drag/Arrows 360° Cam · LMB Slash · RMB Parry · G Art · X Lock · [M] Map · [I] 3D Armoury</div>
       </div>
     `;
 
@@ -328,6 +332,7 @@ export class HudController {
     this.elShards = this.hudLayer.querySelector('#hud-shards')!;
     this.elScore = this.hudLayer.querySelector('#hud-score')!;
     this.elArmoryBtn = this.hudLayer.querySelector('#btn-armory')!;
+    this.elMapBtn = this.hudLayer.querySelector('#btn-map')!;
     this.elSkillsBtn = this.hudLayer.querySelector('#btn-skills')!;
     this.elLoreBtn = this.hudLayer.querySelector('#btn-lore')!;
     this.elSfxBtn = this.hudLayer.querySelector('#btn-sfx')!;
@@ -347,6 +352,7 @@ export class HudController {
     this.elGearArtDesc = this.hudLayer.querySelector('#hud-gear-art-desc')!;
 
     this.elArmoryBtn.addEventListener('click', () => this.toggleArmory());
+    this.elMapBtn.addEventListener('click', () => this.toggleWorldMap());
     this.elSkillsBtn.addEventListener('click', () => this.toggleSkillTree());
     this.elLoreBtn.addEventListener('click', () => this.toggleChronicles());
     this.elSfxBtn.addEventListener('click', () => {
@@ -505,11 +511,26 @@ export class HudController {
       !this.skillTreeOpen &&
       !this.armoryOpen &&
       !this.chroniclesOpen &&
+      !this.mapOpen &&
       !this.engine.paused &&
       !this.engine.pendingModal &&
       !this.engine.activeCutscene &&
       (coarse || this.touchForced);
     this.touchLayer.classList.toggle('visible', !!show);
+  }
+
+  public toggleWorldMap(): void {
+    if (this.engine.mode !== 'playing' || this.engine.pendingModal || this.engine.activeCutscene) return;
+    this.mapOpen = !this.mapOpen;
+    if (this.mapOpen) {
+      this.armoryOpen = false;
+      this.skillTreeOpen = false;
+      this.chroniclesOpen = false;
+    }
+    this.engine.paused = this.mapOpen;
+    sound.play('click');
+    this.syncTouchVisibility();
+    this.renderOverlay(true);
   }
 
   public toggleArmory(): void {
@@ -518,6 +539,7 @@ export class HudController {
     if (this.armoryOpen) {
       this.skillTreeOpen = false;
       this.chroniclesOpen = false;
+      this.mapOpen = false;
     }
     this.engine.paused = this.armoryOpen;
     sound.play('click');
@@ -531,6 +553,7 @@ export class HudController {
     if (this.skillTreeOpen) {
       this.armoryOpen = false;
       this.chroniclesOpen = false;
+      this.mapOpen = false;
     }
     this.engine.paused = this.skillTreeOpen;
     sound.play('click');
@@ -545,6 +568,7 @@ export class HudController {
     if (this.chroniclesOpen) {
       this.armoryOpen = false;
       this.skillTreeOpen = false;
+      this.mapOpen = false;
       this.titleBlessingsOpen = false;
     }
     if (this.engine.mode === 'playing') {
@@ -570,10 +594,11 @@ export class HudController {
       return;
     }
     if (this.engine.mode !== 'playing' || this.engine.pendingModal) return;
-    if (this.armoryOpen || this.skillTreeOpen || this.chroniclesOpen) {
+    if (this.armoryOpen || this.skillTreeOpen || this.chroniclesOpen || this.mapOpen) {
       this.armoryOpen = false;
       this.skillTreeOpen = false;
       this.chroniclesOpen = false;
+      this.mapOpen = false;
       this.engine.paused = false;
     } else {
       this.engine.paused = !this.engine.paused;
@@ -701,21 +726,37 @@ export class HudController {
       }
 
       const diffDef = DIFFICULTY_MAP[snap.difficulty];
-      const waveSuffix =
-        !snap.roomCleared && snap.totalWaves > 1 ? ` · WAVE ${snap.wave}/${snap.totalWaves}` : snap.roomCleared ? ' · CLEAR' : '';
-      this.elChamberMain.textContent = `FLOOR ${snap.floor} · CHAMBER ${snap.roomIndex}/${snap.roomsPerFloor}${waveSuffix} · ${diffDef.name}`;
-      this.elChamberSub.textContent = snap.biome.name;
-
-      const dotSig = `${snap.roomIndex}|${snap.roomsPerFloor}|${snap.roomCleared}`;
-      if (dotSig !== this.lastFloorDotSig) {
-        this.lastFloorDotSig = dotSig;
-        let dots = '';
-        for (let i = 1; i <= snap.roomsPerFloor; i++) {
-          const isBoss = i === snap.roomsPerFloor;
-          const cls = i < snap.roomIndex ? 'done' : i === snap.roomIndex ? (snap.roomCleared ? 'done' : 'current') : '';
-          dots += `<span class="floor-dot ${cls} ${isBoss ? 'boss' : ''}"></span>`;
+      if (snap.openWorld) {
+        this.elChamberMain.textContent = `OPEN WORLD · ${snap.wardensSlainWorld}/3 WARDENS SLAIN · ${diffDef.name}`;
+        this.elChamberSub.textContent = snap.regionName;
+        this.elMapBtn.style.display = 'inline-flex';
+        const dotSig = `OW|${snap.regionName}|${snap.wardensSlainWorld}`;
+        if (dotSig !== this.lastFloorDotSig) {
+          this.lastFloorDotSig = dotSig;
+          this.elFloorDots.innerHTML = OPEN_WORLD_REGIONS.map((r) => {
+            const slain = r.bossKind ? Boolean(eng.bossesDefeatedInWorld[r.bossKind]) : false;
+            const cur = r.id === eng.currentRegionId;
+            return `<span class="floor-dot ${slain ? 'done' : cur ? 'current' : ''} ${r.bossKind ? 'boss' : ''}" title="${escapeHtml(r.name)}"></span>`;
+          }).join('');
         }
-        this.elFloorDots.innerHTML = dots;
+      } else {
+        this.elMapBtn.style.display = 'none';
+        const waveSuffix =
+          !snap.roomCleared && snap.totalWaves > 1 ? ` · WAVE ${snap.wave}/${snap.totalWaves}` : snap.roomCleared ? ' · CLEAR' : '';
+        this.elChamberMain.textContent = `FLOOR ${snap.floor} · CHAMBER ${snap.roomIndex}/${snap.roomsPerFloor}${waveSuffix} · ${diffDef.name}`;
+        this.elChamberSub.textContent = snap.biome.name;
+
+        const dotSig = `${snap.roomIndex}|${snap.roomsPerFloor}|${snap.roomCleared}`;
+        if (dotSig !== this.lastFloorDotSig) {
+          this.lastFloorDotSig = dotSig;
+          let dots = '';
+          for (let i = 1; i <= snap.roomsPerFloor; i++) {
+            const isBoss = i === snap.roomsPerFloor;
+            const cls = i < snap.roomIndex ? 'done' : i === snap.roomIndex ? (snap.roomCleared ? 'done' : 'current') : '';
+            dots += `<span class="floor-dot ${cls} ${isBoss ? 'boss' : ''}"></span>`;
+          }
+          this.elFloorDots.innerHTML = dots;
+        }
       }
 
       if (snap.boss) {
@@ -934,6 +975,7 @@ export class HudController {
       this.skillTreeOpen,
       this.skillTreeTab,
       this.chroniclesOpen,
+      this.mapOpen,
       this.titleBlessingsOpen,
       snap.pendingModal?.title ?? '',
       snap.pendingModal?.options.map((o) => `${o.id}:${o.sold ? 1 : 0}`).join(',') ?? '',
@@ -980,6 +1022,11 @@ export class HudController {
       return;
     }
 
+    if (this.mapOpen) {
+      this.renderWorldMapModal();
+      return;
+    }
+
     if (this.armoryOpen) {
       this.renderArmoryModal();
       return;
@@ -996,6 +1043,84 @@ export class HudController {
     }
 
     this.overlayLayer.innerHTML = '';
+  }
+
+  private renderWorldMapModal(): void {
+    const eng = this.engine;
+    const p = eng.player;
+    const pxPct = Math.max(4, Math.min(96, (p.x / OPEN_WORLD_W) * 100));
+    const pyPct = Math.max(4, Math.min(96, (p.y / OPEN_WORLD_H) * 100));
+
+    const mapNodesHtml = OPEN_WORLD_REGIONS.map((reg) => {
+      const rx = (reg.cx / OPEN_WORLD_W) * 100;
+      const ry = (reg.cy / OPEN_WORLD_H) * 100;
+      const slain = reg.bossKind ? Boolean(eng.bossesDefeatedInWorld[reg.bossKind]) : false;
+      const badge = reg.bossKind ? (slain ? '✓ SLAIN' : `⚔ ${reg.bossName}`) : '✦ SAFE HAVEN';
+      return `
+        <button class="map-node" data-fast-travel="${reg.id}" style="left:${rx}%;top:${ry}%;border-color:${reg.color}">
+          <div style="color:${reg.color}">${escapeHtml(reg.name.split(' ')[0])} ${escapeHtml(reg.name.split(' ')[1] ?? '')}</div>
+          <div style="font-size:8px;color:${slain ? '#4ade80' : '#fde047'}">${escapeHtml(badge)}</div>
+        </button>
+      `;
+    }).join('');
+
+    const cardsHtml = OPEN_WORLD_REGIONS.map((reg) => {
+      const slain = reg.bossKind ? Boolean(eng.bossesDefeatedInWorld[reg.bossKind]) : false;
+      const isHere = eng.currentRegionId === reg.id;
+      const statusHtml = reg.bossKind
+        ? `<span style="color:${slain ? '#4ade80' : '#fb7185'}">${slain ? '✓ WARDEN DEFEATED' : `⚔ BOSS: ${escapeHtml(reg.bossName ?? '')}`}</span>`
+        : '<span style="color:#34d399">✦ BAZAAR · FOUNTAIN · GRIMOIRE</span>';
+      return `
+        <div class="map-region-card" style="border-left-color:${reg.color}">
+          <div class="evo-name-row">
+            <span style="color:${reg.color};font-family:var(--display);font-size:13px;font-weight:700">${escapeHtml(reg.name)}</span>
+            ${isHere ? '<span style="color:var(--gold);font-size:10px">★ YOU ARE HERE</span>' : ''}
+          </div>
+          <div class="evo-desc">${escapeHtml(reg.subtitle)}</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;gap:8px">
+            <span style="font-family:var(--mono);font-size:10px">${statusHtml}</span>
+            <button class="hud-btn armory-btn" data-fast-travel="${reg.id}">✦ FAST TRAVEL</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    this.overlayLayer.innerHTML = `
+      <div class="overlay-screen">
+        <div class="modal-card">
+          <div class="modal-header">
+            <div>
+              <h2 class="modal-title">ATLAS OF VEYRA · OPEN WORLD MAP &amp; WAYSTONES</h2>
+              <div class="modal-sub">Roam freely across all 4 seamless regions or click any Waystone for instant Fast Travel</div>
+            </div>
+            <button class="btn-secondary" id="btn-close-map">RESUME [M]</button>
+          </div>
+          <div class="modal-body">
+            <div class="world-map-layout">
+              <div class="world-map-board">
+                <div class="map-road-h"></div>
+                <div class="map-road-v"></div>
+                ${mapNodesHtml}
+                <div class="map-player-pin" style="left:${pxPct}%;top:${pyPct}%" title="Kaelen"></div>
+              </div>
+              <div class="map-region-list">${cardsHtml}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.overlayLayer.querySelector('#btn-close-map')!.addEventListener('click', () => this.toggleWorldMap());
+    this.overlayLayer.querySelectorAll<HTMLElement>('[data-fast-travel]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const regId = el.dataset.fastTravel as OpenRegionId;
+        this.mapOpen = false;
+        this.engine.paused = false;
+        this.engine.fastTravel(regId);
+        this.syncTouchVisibility();
+        this.renderOverlay(true);
+      });
+    });
   }
 
   private renderCutscene(cs: CutsceneScript): void {
@@ -1178,20 +1303,20 @@ export class HudController {
             <div class="meta-pill" style="color:var(--cyan)">✦ ${meta.shards} ASTRAL SHARDS · ${meta.bossesSlain} WARDENS SLAIN</div>
           </div>
           <div class="title-hero">
-            <div class="title-kicker">3D OPEN SKY-REALM ACTION RPG · CUSTOM BOSSES &amp; ANIMATED CUTSCENES</div>
+            <div class="title-kicker">3D ZELDA-STYLE FREE-ROAM OPEN WORLD · CEL-SHADED RUINS &amp; COLOSSAL BOSSES</div>
             <h1 class="title-logo">CHRONOBLADE: ASTRAL RIFT</h1>
-            <div class="title-sub">3D Paragliding &amp; Flurry Rush · 360° Custom Armoury, Transmog &amp; Hide Armor · 12 Boss Powers · 48 Honing Masteries · 8 Resonances</div>
+            <div class="title-sub">Roam 4 Seamless Regions · 3D Paragliding &amp; Proper Running Kinematics · 360° Custom Armoury · 12 Boss Powers · 48 Masteries</div>
             <div class="diff-row">${diffPills}</div>
             <div class="diff-desc-line" style="color:${activeDiff.color}">${escapeHtml(activeDiff.desc)}</div>
             <div class="title-cta-row">
-              <button class="btn-primary" id="btn-start-run">BEGIN 3D CHRONICLE</button>
+              <button class="btn-primary" id="btn-start-run">EXPLORE OPEN WORLD</button>
               <button class="btn-secondary btn-boss-trial" id="btn-boss-trial" title="Jump straight into the Verdant Colossus Awakening Cutscene & 3D Boss Battle!">⚔ VERDANT COLOSSUS DUEL</button>
               <button class="btn-secondary" id="btn-open-blessings">SANCTUARY (✦${meta.shards})</button>
               <button class="btn-secondary" id="btn-open-lore">CHRONICLES &amp; BOSSES</button>
             </div>
           </div>
           <div class="title-controls">
-            WASD Move · SPACE Jump/Astral Glider · SHIFT Sprint/Flurry Dodge · Drag/Arrows 360° Cam · LMB Slash · RMB Parry · G Gear Art · X Lock-On · I 3D Armoury
+            WASD Run · SPACE Jump/Astral Glider · SHIFT Sprint/Flurry · Drag/Arrows 360° Cam · LMB Slash · RMB Parry · G Art · X Lock · M World Map · I 3D Armoury
           </div>
         </div>
       </div>
@@ -1199,7 +1324,7 @@ export class HudController {
 
     this.overlayLayer.querySelector('#btn-start-run')!.addEventListener('click', () => {
       sound.unlock();
-      this.engine.startNewRun(false);
+      this.engine.startOpenWorld(false);
       this.renderOverlay(true);
     });
     this.overlayLayer.querySelector('#btn-boss-trial')!.addEventListener('click', () => {
